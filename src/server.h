@@ -102,6 +102,7 @@ typedef struct client {
   unsigned              recvBytesToDrain;
   unsigned              priority;
   char                  disconnect; /* disconnect detected */
+  char                  *sssb; // scalar string scratch buffer
   /* GATEWAY PATCH: the interface this client came in through (set before its thread runs) */
   struct rsrv_iface_config *iface;
 } client;
@@ -152,7 +153,7 @@ struct event_ext {
     ELLNODE                 node;
     caHdrLargeArray         msg;
     struct channel_in_use   *pciu;
-    struct event_block      *pdbev;     /* ptr to db event block */
+    struct evSubscrip       *pdbev;     /* ptr to db event block */
     unsigned                size;       /* for speed */
     unsigned                mask;
     char                    modified;   /* mod & ev flw ctrl enbl */
