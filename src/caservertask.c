@@ -102,6 +102,7 @@ static void req_server (void *pParm)
                 epicsThreadSleep ( 15.0 );
                 continue;
             }
+            pClient->iface = conf; /* GATEWAY PATCH */
 
             LOCK_CLIENTQ;
             ellAdd ( &clientQ, &pClient->node );
@@ -171,6 +172,7 @@ SOCKET* rsrv_grab_tcp(unsigned short *port)
     while(ellCount(&casIntfAddrList)>0) {
         ELLNODE *cur, *next;
         unsigned ok = 1;
+        unsigned keepPort = 0; /* GATEWAY PATCH */
 
         for(i=0; i<ellCount(&casIntfAddrList); i++) {
             if(socks[i] != INVALID_SOCKET)
@@ -184,8 +186,14 @@ SOCKET* rsrv_grab_tcp(unsigned short *port)
         {
             SOCKET tcpsock;
             osiSockAddr ifaceAddr = ((osiSockAddrNode *)cur)->addr;
+            /* GATEWAY PATCH: an interface with its own port binds exactly that one */
+            int ownPort = RSRV_IFACE_OWN_PORT(&ifaceAddr);
+            osiSockAddr bindAddr;
 
             scratch.ia.sin_addr = ifaceAddr.ia.sin_addr;
+            bindAddr = scratch;
+            if (ownPort)
+                bindAddr.ia.sin_port = ifaceAddr.ia.sin_port;
 
             tcpsock = socks[i] = epicsSocketCreate (AF_INET, SOCK_STREAM, 0);
             if(tcpsock==INVALID_SOCKET)
@@ -193,11 +201,10 @@ SOCKET* rsrv_grab_tcp(unsigned short *port)
 
             epicsSocketEnableAddressReuseDuringTimeWaitState ( tcpsock );
 
-            if(bind(tcpsock, &scratch.sa, sizeof(scratch))==0 && listen(tcpsock, 20)==0) {
-                if(scratch.ia.sin_port==0) {
+            if(bind(tcpsock, &bindAddr.sa, sizeof(bindAddr))==0 && listen(tcpsock, 20)==0) {
+                if(!ownPort && scratch.ia.sin_port==0) {
                     /* use first socket to pick a random port */
                     osiSocklen_t alen = sizeof(ifaceAddr);
-                    assert(i==0);
                     if(getsockname(tcpsock, &ifaceAddr.sa, &alen)) {
                         char sockErrBuf[64];
                         epicsSocketConvertErrnoToString (
@@ -214,6 +221,24 @@ SOCKET* rsrv_grab_tcp(unsigned short *port)
             } else {
                 int errcode = SOCKERRNO;
                 /* bind fails.  React harshly to unexpected errors to avoid an infinite loop */
+                /* GATEWAY PATCH: an interface's own port is never replaced by a random one */
+                if(ownPort && (errcode==SOCK_EADDRINUSE || errcode==SOCK_EACCES)) {
+                    int j;
+                    char name[40];
+                    ipAddrToDottedIP(&bindAddr.ia, name, sizeof(name));
+                    errlogPrintf("CAS " ERL_ERROR ": can't bind %s, skipping this interface\n", name);
+
+                    for(j=0; j<=i; j++) {
+                        epicsSocketDestroy(socks[j]);
+                        socks[j] = INVALID_SOCKET;
+                    }
+
+                    ellDelete(&casIntfAddrList, cur);
+                    free(cur);
+                    ok = 0;
+                    keepPort = 1;
+                    break;
+                }
                 if(errcode==SOCK_EADDRNOTAVAIL) {
                     /* this is not a bind()able address. */
                     int j;
@@ -250,6 +275,8 @@ SOCKET* rsrv_grab_tcp(unsigned short *port)
         }
 
         if (ok) {
+            if (scratch.ia.sin_port==0) /* GATEWAY PATCH: only interfaces with their own port */
+                scratch.ia.sin_port = htons(*port);
             assert(scratch.ia.sin_port!=0);
             *port = ntohs(scratch.ia.sin_port);
 
@@ -264,6 +291,7 @@ SOCKET* rsrv_grab_tcp(unsigned short *port)
                 }
             }
 
+            if (!keepPort) /* GATEWAY PATCH */
             scratch.ia.sin_port=0; /* next iteration starts with a random port */
         }
     }
@@ -609,6 +637,7 @@ void rsrv_init (void)
             conf = callocMustSucceed(1, sizeof(*conf), "rsrv_init");
 
             conf->tcpAddr = ((osiSockAddrNode *)cur)->addr;
+            if (!RSRV_IFACE_OWN_PORT(&conf->tcpAddr)) /* GATEWAY PATCH */
             conf->tcpAddr.ia.sin_port = htons(ca_server_port);
             conf->tcp = socks[i];
             socks[i] = INVALID_SOCKET;
@@ -624,6 +653,7 @@ void rsrv_init (void)
                 cantProceed("rsrv_init ran out of udp sockets");
 
             conf->udpAddr = conf->tcpAddr;
+            if (!RSRV_IFACE_OWN_PORT(&((osiSockAddrNode *)cur)->addr)) /* GATEWAY PATCH */
             conf->udpAddr.ia.sin_port = htons(ca_udp_port);
 
             epicsSocketEnableAddressUseForDatagramFanout ( conf->udp );

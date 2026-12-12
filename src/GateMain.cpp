@@ -16,15 +16,62 @@
 
 extern "C" {
 void rsrvIocRegister(void);
-static const iocshArg clA0 = { "name", iocshArgString }, clA1 = { "addr_list", iocshArgString }, clA2 = { "auto_addr", iocshArgInt }, clA3 = { "port", iocshArgInt };
+static const iocshArg clA0 = { "name", iocshArgString }, clA1 = { "addrlist", iocshArgString }, clA2 = { "autoaddrlist", iocshArgInt }, clA3 = { "serverport", iocshArgInt };
 static const iocshArg * const clAs[] = { &clA0, &clA1, &clA2, &clA3 };
-static const iocshFuncDef clDef = GATE_IOCSH_FUNCDEF("gateCreateClient", 4, clAs, "Create client");
+static const iocshFuncDef clDef = GATE_IOCSH_FUNCDEF("gateCreateClient", 4, clAs,
+    "Create an upstream CA client (serverport 0: default)");
 static void clCall(const iocshArgBuf *a) { gate_create_client_cmd(a[0].sval, a[1].sval, a[2].ival, a[3].ival); }
 
-static const iocshArg pvA0 = { "pattern", iocshArgString }, pvA1 = { "client", iocshArgString }, pvA2 = { "as_group", iocshArgString }, pvA3 = { "target", iocshArgString };
-static const iocshArg * const pvAs[] = { &pvA0, &pvA1, &pvA2, &pvA3 };
-static const iocshFuncDef pvDef = GATE_IOCSH_FUNCDEF("gateAddPV", 4, pvAs, "Add PV (optional target: PCRE2 $1-style rewrite of the upstream name)");
-static void pvCall(const iocshArgBuf *a) { gate_add_pv_cmd(a[0].sval, a[1].sval, a[2].sval, a[3].sval); }
+static const iocshArg svA0 = { "name", iocshArgString }, svA1 = { "interfaces", iocshArgString }, svA2 = { "clients", iocshArgString },
+                      svA3 = { "addrlist", iocshArgString }, svA4 = { "autoaddrlist", iocshArgInt }, svA5 = { "serverport", iocshArgInt };
+static const iocshArg * const svAs[] = { &svA0, &svA1, &svA2, &svA3, &svA4, &svA5 };
+static const iocshFuncDef svDef = GATE_IOCSH_FUNCDEF("gateCreateServer", 6, svAs,
+    "Create a downstream CA server before gateStart (interfaces/clients: lists; addrlist/autoaddrlist: beacons; serverport 0: from the environment)");
+static void svCall(const iocshArgBuf *a) { gate_create_server_cmd(a[0].sval, a[1].sval, a[2].sval, a[3].sval, a[4].ival, a[5].ival); }
+
+static const iocshArg stA0 = { "", iocshArgString };
+static const iocshArg * const stAs[] = { &stA0 };
+static const iocshFuncDef stDef = GATE_IOCSH_FUNCDEF("gateStart", 0, stAs,
+    "Start the CA server on all servers' interfaces");
+static void stCall(const iocshArgBuf *) {
+    if (gate_start() != 0) return;
+    if (rsrv_psrv) {
+        if (rsrv_psrv->init) rsrv_psrv->init();
+        if (rsrv_psrv->run) rsrv_psrv->run();
+    }
+    errlogPrintf("gateStart: CA server running\n");
+}
+
+static const iocshArg pvA0 = { "server", iocshArgString }, pvA1 = { "pattern", iocshArgString }, pvA2 = { "client", iocshArgString },
+                      pvA3 = { "as_group", iocshArgString }, pvA4 = { "asl", iocshArgInt }, pvA5 = { "target", iocshArgString };
+static const iocshArg * const pvAs[] = { &pvA0, &pvA1, &pvA2, &pvA3, &pvA4, &pvA5 };
+static const iocshFuncDef pvDef = GATE_IOCSH_FUNCDEF("gateAddPV", 6, pvAs,
+    "Add an ALLOW/ALIAS route to a server (client \"\": any of the server's; target: PCRE2 $1-style upstream name)");
+static void pvCall(const iocshArgBuf *a) { gate_add_pv_cmd(a[0].sval, a[1].sval, a[2].sval, a[3].sval, a[4].ival, a[5].sval); }
+
+static const iocshArg dnA0 = { "server", iocshArgString }, dnA1 = { "pattern", iocshArgString }, dnA2 = { "hosts", iocshArgString };
+static const iocshArg * const dnAs[] = { &dnA0, &dnA1, &dnA2 };
+static const iocshFuncDef dnDef = GATE_IOCSH_FUNCDEF("gateAddDeny", 3, dnAs,
+    "Add a DENY route to a server (hosts: list for DENY FROM; empty: deny for everyone)");
+static void dnCall(const iocshArgBuf *a) { gate_add_deny_cmd(a[0].sval, a[1].sval, a[2].sval); }
+
+static const iocshArg plA0 = { "server", iocshArgString }, plA1 = { "filename", iocshArgString };
+static const iocshArg * const plAs[] = { &plA0, &plA1 };
+static const iocshFuncDef plDef = GATE_IOCSH_FUNCDEF("gateLoadPVList", 2, plAs,
+    "Append the routes of a pvlist file to a server");
+static void plCall(const iocshArgBuf *a) { gate_load_pvlist_cmd(a[0].sval, a[1].sval); }
+
+static const iocshArg crA0 = { "server", iocshArgString };
+static const iocshArg * const crAs[] = { &crA0 };
+static const iocshFuncDef crDef = GATE_IOCSH_FUNCDEF("gateClearRoutes", 1, crAs,
+    "Remove all routes of a server (it then denies everything)");
+static void crCall(const iocshArgBuf *a) { gate_clear_routes_cmd(a[0].sval); }
+
+static const iocshArg rrA0 = { "server", iocshArgString };
+static const iocshArg * const rrAs[] = { &rrA0 };
+static const iocshFuncDef rrDef = GATE_IOCSH_FUNCDEF("gateRouteReport", 1, rrAs,
+    "List the servers (or one) with their interfaces, clients and routes");
+static void rrCall(const iocshArgBuf *a) { gate_route_report_cmd(a[0].sval); }
 
 static const iocshArg ldA0 = { "filename", iocshArgString };
 static const iocshArg * const ldAs[] = { &ldA0 };
@@ -36,11 +83,11 @@ static const iocshArg * const laAs[] = { &laA0 };
 static const iocshFuncDef laDef = GATE_IOCSH_FUNCDEF("gateLoadAccess", 1, laAs, "Load access security (ACF) file");
 static void laCall(const iocshArgBuf *a) { gate_load_access(a[0].sval); }
 
-static const iocshArg siA0 = { "prefix", iocshArgString }, siA1 = { "as_group", iocshArgString };
-static const iocshArg * const siAs[] = { &siA0, &siA1 };
-static const iocshFuncDef siDef = GATE_IOCSH_FUNCDEF("gateInitStats", 2, siAs,
-    "Create gateway statistics PVs (<prefix>:vctotal/pvtotal/connected/active/inactive); as_group defaults to DEFAULT");
-static void siCall(const iocshArgBuf *a) { gate_init_stats_cmd(a[0].sval, a[1].sval); }
+static const iocshArg siA0 = { "server", iocshArgString }, siA1 = { "prefix", iocshArgString }, siA2 = { "as_group", iocshArgString };
+static const iocshArg * const siAs[] = { &siA0, &siA1, &siA2 };
+static const iocshFuncDef siDef = GATE_IOCSH_FUNCDEF("gateInitStats", 3, siAs,
+    "Create gateway statistics PVs <prefix>vctotal etc. on a server (prefix used verbatim); as_group defaults to DEFAULT");
+static void siCall(const iocshArgBuf *a) { gate_init_stats_cmd(a[0].sval, a[1].sval, a[2].sval); }
 
 static const iocshArg ptA0 = { "addr", iocshArgString }, ptA1 = { "config", iocshArgInt }, ptA2 = { "timeout", iocshArgDouble };
 static const iocshArg * const ptAs[] = { &ptA0, &ptA1, &ptA2 };
@@ -80,7 +127,13 @@ static void udCall(const iocshArgBuf *a) { gate_set_unsubscribe_delay_cmd(a[0].d
 
 void gateIocRegister(void) {
     iocshRegister(&clDef, clCall);
+    iocshRegister(&svDef, svCall);
+    iocshRegister(&stDef, stCall);
     iocshRegister(&pvDef, pvCall);
+    iocshRegister(&dnDef, dnCall);
+    iocshRegister(&plDef, plCall);
+    iocshRegister(&crDef, crCall);
+    iocshRegister(&rrDef, rrCall);
     iocshRegister(&ldDef, ldCall);
     iocshRegister(&laDef, laCall);
     iocshRegister(&siDef, siCall);
@@ -95,8 +148,8 @@ void gateIocRegister(void) {
 
 int main(int argc, char *argv[]) {
     gate_init(); rsrvIocRegister(); gateIocRegister();
-    if (rsrv_psrv) { if (rsrv_psrv->init) rsrv_psrv->init(); if (rsrv_psrv->run) rsrv_psrv->run(); }
-    std::cout << "CA Gateway (rsrv-based) starting..." << std::endl;
+    // rsrv is only started by gateStart, once the servers (and so its interfaces) are known.
+    std::cout << "CA Gateway (rsrv-based): configure, then gateStart" << std::endl;
     iocsh(NULL);
     // Never return from main(): rsrv's server and per-client threads keep running until the
     // process ends (rsrv has no shutdown in the supported Base versions), so static destructors

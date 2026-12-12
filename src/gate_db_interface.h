@@ -7,8 +7,11 @@ extern "C" {
 void gate_init(void);
 // Orderly teardown (background threads, upstream CA contexts) before static destructors run.
 void gate_shutdown(void);
-void* gate_create_channel(const char* name);
-int gate_channel_exists(const char* name);
+// Search path (gateShim.c's dbChannelTest()): does the server owning the rsrv interface
+// `local`:`localPort` (the TCP endpoint the request belongs to) offer `name` to the client at
+// `peer`? Addresses are IPv4 in network byte order, the port in host order; 0 if unknown.
+// Starts the upstream connect, and answers yes once it's connected.
+int gate_channel_exists(const char* name, unsigned int local, unsigned short localPort, unsigned int peer);
 void gate_wait_channel_ready(void* handle);
 int gate_native_ca_type(void* handle);
 long gate_native_count(void* handle);
@@ -54,23 +57,33 @@ void gate_queue_set_flow_ctrl(void* queue, int on);
 void gate_set_queue_limits_cmd(int maxElements, int maxBytes, const char* policy);
 void gate_queue_report_cmd(int level);
 void gate_create_client_cmd(const char* name, const char* addr_list, int auto_addr, int port);
-void gate_add_pv_cmd(const char* pattern, const char* client_name, const char* as_group, const char* target);
-// Adds a DENY route: hosts_csv empty = blanket deny (hidden from every client); otherwise a
-// comma-separated host list -- matched by exact string against the client's self-reported CA
-// HOST_NAME (same convention as HAG matching, see gate_asCheckClientIP), denying only those
-// hosts while other clients still see whatever an ALLOW/ALIAS route grants for the same name.
-void gate_add_deny_cmd(const char* pattern, const char* hosts_csv);
+// A downstream CA server: interfaces and clients are whitespace/comma-separated lists.
+void gate_create_server_cmd(const char* name, const char* interfaces, const char* clients,
+                            const char* addr_list, int auto_addr, int port);
+// Routes of a server (see GateLogic.cpp's match_routes_locked()). client empty: any of the
+// server's clients; target: PCRE2 "$1"-style rewrite of the upstream name, empty: same name.
+void gate_add_pv_cmd(const char* server, const char* pattern, const char* client,
+                     const char* as_group, int asl, const char* target);
+// hosts empty: blanket deny; else DENY FROM these hosts (names or addresses), matched against
+// the requesting client's IP address.
+void gate_add_deny_cmd(const char* server, const char* pattern, const char* hosts);
+void gate_load_pvlist_cmd(const char* server, const char* filename);
+void gate_clear_routes_cmd(const char* server);
+void gate_route_report_cmd(const char* server);
+// gateStart: configures rsrv from the servers; 0 if GateMain.cpp should now start rsrv.
+int gate_start(void);
 void gate_load_config(const char* filename);
 // Loads an ACF (access security) file via asInitFile(); see GateLogic.cpp for details.
 void gate_load_access(const char* filename);
 void* gate_get_as_member(void* handle);
-// Claim-time channel lookup, host-aware: hostname is the requesting client's self-reported
-// CA HOST_NAME (NULL if unknown), used to evaluate DENY FROM routes even against an
-// already-cached channel. gate_create_channel(name) is gate_create_channel_for_client(name, NULL).
-void* gate_create_channel_for_client(const char* name, const char* hostname);
-// Registers a set of gateway statistics PVs (<prefix>:vctotal/pvtotal/connected/active/
-// inactive) as an iocsh command (gateInitStats); as_group defaults to "DEFAULT" if empty/NULL.
-void gate_init_stats_cmd(const char* prefix, const char* as_group);
+int gate_get_asl(void* handle);
+// Claim path (gateShim.c's dbNameToAddr()/dbChannel_create()): `local`/`peer` as for
+// gate_channel_exists(). Routes are re-evaluated on every claim.
+void* gate_create_channel_for_client(const char* name, unsigned int local, unsigned short localPort,
+                                     unsigned int peer);
+// Registers the statistics PVs "<prefix>vctotal" etc. on a server (gateInitStats); the prefix
+// is used verbatim; as_group defaults to "DEFAULT" if empty/NULL.
+void gate_init_stats_cmd(const char* server, const char* prefix, const char* as_group);
 // Marks `handle` (a real, upstream-backed channel, never a statistics PV) as claimed by one
 // more/one fewer downstream dbChannel -- called by gateShim.c's dbChannel_create/
 // dbChannelDelete, which pair 1:1 per downstream client channel. Drives the "vctotal"/

@@ -3,9 +3,9 @@
 #include <stddef.h>
 #include "gate_compat.h"
 #include "gate_db_interface.h"
-/* For rsrvCurrentClient / struct client (pHostName) -- see gate_current_client_hostname()
- * below. This is rsrv's own per-client-thread identity, already set up (unmodified,
- * vendored) by casAttachThreadToClient()/host_name_action() in caservertask.c/camessage.c. */
+/* For rsrvCurrentClient / struct client -- see gate_current_client_addrs() below. This is
+ * rsrv's own per-client-thread identity, already set up (unmodified, vendored) by
+ * casAttachThreadToClient() in caservertask.c/cast_server.c. */
 #include "server.h"
 
 struct dbBase dummy_dbbase;
@@ -33,8 +33,13 @@ int dbRegisterServer(dbServer *psrv) {
  * client's normal UDP "who has this PV" search to work at all (returns 0 = found, matching
  * the real function's convention).
  */
+static void gate_current_client_addrs(unsigned int *local, unsigned short *localPort, unsigned int *peer);
+
 long dbChannelTest(const char *pname) {
-    return gate_channel_exists(pname) ? 0 : -1;
+    unsigned int local, peer;
+    unsigned short localPort;
+    gate_current_client_addrs(&local, &localPort, &peer);
+    return gate_channel_exists(pname, local, localPort, peer) ? 0 : -1;
 }
 
 /*
@@ -62,35 +67,50 @@ static void gate_fill_addr(struct dbAddr *paddr, void *gh) {
 }
 
 /*
- * Recovers the requesting client's self-reported CA hostname (from the CA_PROTO_HOST_NAME
- * message, processed by host_name_action() in camessage.c) for use by DENY-FROM route
- * matching (see gate_create_channel_for_client() in GateLogic.cpp). dbNameToAddr()/
- * dbChannel_create() below run synchronously on the same per-TCP-client thread that already
- * ran host_name_action() for this client (one thread per client, camsgtask()), so
- * rsrvCurrentClient (set by casAttachThreadToClient(), caservertask.c) already reflects the
- * right client here -- no changes to any vendored file needed. Returns NULL (treated as
- * "unknown host", DENY FROM never matches) if called from a thread with no attached client,
- * e.g. any caller other than the normal per-client TCP message loop.
+ * The request being handled on this thread: `local`:`localPort` is the TCP endpoint of the rsrv
+ * interface it came in through, which selects the gateway server (see gate_channel_exists()/
+ * gate_create_channel_for_client() in GateLogic.cpp), `peer` the requesting client, for DENY
+ * FROM routes. Addresses IPv4 in network byte order, the port in host order; 0 if unknown.
+ * rsrv runs every request of a client on a thread attached to that client
+ * (casAttachThreadToClient(), caservertask.c): the per-client TCP thread, or the UDP thread of
+ * the interface a search arrived on, so rsrvCurrentClient is the right client here.
+ * client->iface (a GATEWAY PATCH in the vendored rsrv) is that interface -- for UDP too, where
+ * tcpAddr is the TCP endpoint search replies announce. client->addr is the TCP peer, or for
+ * UDP the sender of the datagram being processed (cast_server() sets it before camessage()).
  */
-static const char* gate_current_client_hostname(void) {
+static void gate_current_client_addrs(unsigned int *local, unsigned short *localPort, unsigned int *peer) {
     struct client *c;
-    if (!rsrvCurrentClient) return NULL;
+    *local = *peer = 0;
+    if (!rsrvCurrentClient) return;
     c = (struct client *) epicsThreadPrivateGet(rsrvCurrentClient);
-    if (!c || !c->pHostName || !c->pHostName[0]) return NULL;
-    return c->pHostName;
+    if (!c) return;
+    *peer = c->addr.sin_addr.s_addr;
+    *localPort = 0;
+    if (c->iface) {
+        *local = c->iface->tcpAddr.ia.sin_addr.s_addr;
+        *localPort = ntohs(c->iface->tcpAddr.ia.sin_port);
+    }
 }
 
 long dbNameToAddr(const char *pname, struct dbAddr *paddr) {
-    void* gh = gate_create_channel_for_client(pname, gate_current_client_hostname());
+    unsigned int local, peer;
+    void* gh;
+    gate_current_client_addrs(&local, &localPort, &peer);
+    gh = gate_create_channel_for_client(pname, local, localPort, peer);
     if (!gh) return -1;
+    unsigned short localPort;
     gate_wait_channel_ready(gh);
     gate_fill_addr(paddr, gh);
     return 0;
 }
 
 struct dbChannel * dbChannel_create(const char *name) {
-    void* gh = gate_create_channel_for_client(name, gate_current_client_hostname());
+    unsigned int local, peer;
+    void* gh;
+    gate_current_client_addrs(&local, &localPort, &peer);
+    gh = gate_create_channel_for_client(name, local, localPort, peer);
     if (!gh) return NULL;
+    unsigned short localPort;
     /* Claim first: claiming is what creates the upstream data subscription that
      * gate_wait_channel_ready() waits for. */
     gate_channel_claim(gh);
@@ -248,7 +268,10 @@ void* asDbGetMemberPvt(struct dbChannel *chan) {
     struct dbChannelGate *gchan = (struct dbChannelGate *)((char*)chan - offsetof(struct dbChannelGate, chan));
     return gate_get_as_member(gchan->gateHandle);
 }
-int asDbGetAsl(struct dbChannel *chan) { return 0; }
+int asDbGetAsl(struct dbChannel *chan) {
+    struct dbChannelGate *gchan = (struct dbChannelGate *)((char*)chan - offsetof(struct dbChannelGate, chan));
+    return gate_get_asl(gchan->gateHandle);
+}
 
 const ENV_PARAM gate_mcast_ttl = { (char*)"EPICS_CA_MCAST_TTL", (char*)"32" };
 const ENV_PARAM gate_auto_array_bytes = { (char*)"EPICS_CA_AUTO_ARRAY_BYTES", (char*)"YES" };

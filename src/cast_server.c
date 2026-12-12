@@ -149,6 +149,7 @@ void cast_server(void *pParm)
         conf->client = client;
     }
     client->udpRecv = recv_sock;
+    client->iface = conf; /* GATEWAY PATCH */
 
     casAttachThreadToClient ( client );
 

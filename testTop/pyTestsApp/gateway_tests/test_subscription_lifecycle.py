@@ -1,7 +1,9 @@
 """
 Upstream subscriptions follow downstream demand:
 
-- a UDP search alone creates nothing upstream (no channel, no subscription);
+- a UDP search starts the upstream connection, but subscribes to nothing, and is only
+  answered once that connection is up (so a name no IOC has is never answered); a channel
+  nobody claims is removed after the unsubscribe delay;
 - a downstream monitor with the common DBE_VALUE|DBE_ALARM mask shares the gateway's own data
   subscription instead of adding a second one with the same payload;
 - once no downstream client uses a channel any more, its upstream subscriptions are
@@ -97,14 +99,40 @@ def lifecycle_env(*gateway_commands: str):
     )
 
 
-def test_search_creates_nothing_upstream():
+def search_until_answered(pvname: str, timeout: float = 5.0) -> bool:
+    """The first search only starts the upstream connection; a later one gets the answer."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if udp_search(pvname, config.default_gateway_port, timeout=0.5):
+            return True
+    return False
+
+
+def test_search_connects_but_does_not_subscribe():
     with lifecycle_env():
-        assert udp_search("gateway:fast:cnt", config.default_gateway_port)
+        assert search_until_answered("gateway:fast:cnt")
+        assert not udp_search("gateway:no:such:pv", config.default_gateway_port)
+        assert not udp_search("ioc:fast:cnt", config.default_gateway_port)  # DENY
         time.sleep(RATE_SETTLE)
         stats = conftest.GatewayStats()
-        assert stats.pvtotal == 0
-        assert stats.connected == 0
+        assert stats.pvtotal == 2  # ioc:fast:cnt (connected), ioc:no:such:pv (searching)
+        assert stats.connected == 1
+        assert stats.active == 0
         assert upstream_event_rate() == pytest.approx(0.0, abs=0.5)
+
+
+def test_unclaimed_search_channels_are_removed():
+    with lifecycle_env("gateSetUnsubscribeDelay 1"):
+        assert search_until_answered("gateway:fast:cnt")
+        stats = conftest.GatewayStats()
+        assert stats.pvtotal == 1
+        deadline = time.monotonic() + 10.0
+        while stats.pvtotal and time.monotonic() < deadline:
+            time.sleep(0.5)
+            stats.update()
+        assert stats.pvtotal == 0
+        # And found again on the next search.
+        assert search_until_answered("gateway:fast:cnt")
 
 
 def test_value_alarm_monitor_shares_data_subscription():

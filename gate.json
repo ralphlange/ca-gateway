@@ -1,8 +1,20 @@
+/* Example configuration, in the style of p4p's gateway (see CLAUDE.md). */
 {
+    "version": 2,
     "clients": [
-        { "name": "default", "addr_list": "127.0.0.1", "auto_addr": 0, "port": 5064 }
+        { "name": "default", "addrlist": "127.0.0.1", "autoaddrlist": false, "serverport": 5064 }
     ],
-    "pvs": [
-        { "pattern": "testpv", "client": "default", "as_group": "DEFAULT" }
+    "servers": [
+        {
+            "name": "gw",
+            "clients": ["default"],
+            "interface": ["127.0.0.1"],
+            "serverport": 5065,
+            "autoaddrlist": false,
+            "statusprefix": "gw:",
+            "pvs": [
+                { "pattern": "testpv", "as_group": "DEFAULT" }
+            ]
+        }
     ]
 }

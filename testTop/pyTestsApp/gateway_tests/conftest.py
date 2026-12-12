@@ -39,65 +39,13 @@ from . import config
 logger = logging.getLogger(__name__)
 
 
-# The rsrv-based Gateway has no ALIAS/access-security file loading of its own; it's
-# driven entirely by `gateCreateClient`/`gateAddPV`/`gateLoadConfig` iocsh commands. To
-# avoid rewriting every test file's pvlist_contents (written once, in the legacy
-# ALIAS/ALLOW/DENY mini-language), this translates it into the new JSON route schema
-# ({"pattern", "target"?, "client", "as_group"}) instead.
-_PVLIST_LINE_RE = re.compile(
-    r"^(?P<pattern>\S+)\s+(?P<action>ALIAS|ALLOW|DENY)(?:\s+(?P<rest>.*))?$"
-)
-
-
-def _bre_pattern_to_pcre2(pattern: str) -> str:
-    """BRE `\\(..\\)` grouping -> plain PCRE2 `(..)`; already-PCRE patterns pass through."""
-    return pattern.replace(r"\(", "(").replace(r"\)", ")")
-
-
-def _backrefs_to_dollar(text: str) -> str:
-    """Traditional pvlist `\\1`-style backreferences -> PCRE2 `$1`-style, for `target`."""
-    return re.sub(r"\\(\d)", r"$\1", text)
-
-
-def pvlist_text_to_routes(text: str, client: str = "default") -> List[Dict[str, Any]]:
-    """Translate legacy pvlist ALIAS/ALLOW/DENY lines into the new Gateway's JSON routes.
-
-    Only the "EVALUATION ORDER ALLOW, DENY" convention (the only one used anywhere in this
-    repo) is modeled: a DENY route always overrides an ALLOW/ALIAS route matching the same
-    name, regardless of which line came first. "EVALUATION ORDER DENY, ALLOW" is not
-    supported (the ORDER line itself is still just skipped).
-    """
-    routes: List[Dict[str, Any]] = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or line.upper().startswith("EVALUATION"):
-            continue
-        m = _PVLIST_LINE_RE.match(line)
-        if not m:
-            continue
-        pattern = _bre_pattern_to_pcre2(m.group("pattern"))
-        action = m.group("action").upper()
-        rest = (m.group("rest") or "").strip()
-        if action == "DENY":
-            # Blanket DENY hides the name from every client; "DENY FROM host1,host2,..."
-            # hides it only from clients whose self-reported CA hostname is in that list
-            # (see gate_add_deny_cmd()/gate_create_channel_for_client() in GateLogic.cpp).
-            if rest.upper().startswith("FROM"):
-                hosts = [h.strip() for h in rest[4:].split(",") if h.strip()]
-            else:
-                hosts = []
-            routes.append({"pattern": pattern, "action": "deny", "hosts": hosts})
-        elif action == "ALIAS":
-            parts = rest.split(None, 1)
-            if not parts:
-                continue
-            target = _backrefs_to_dollar(parts[0])
-            as_group = parts[1].strip() if len(parts) > 1 else "DEFAULT"
-            routes.append({"pattern": pattern, "action": "allow", "target": target, "client": client, "as_group": as_group})
-        elif action == "ALLOW":
-            as_group = rest if rest else "DEFAULT"
-            routes.append({"pattern": pattern, "action": "allow", "client": client, "as_group": as_group})
-    return routes
+# The rsrv-based Gateway reads pvlist files natively (p4p's dialect: Python/PCRE regular
+# expressions, see GateConfig.cpp). The legacy test pvlists are written for the old Gateway's
+# default BRE flavor, though, whose groups are spelled \(..\); this turns those into regular
+# groups. Already-PCRE pvlists (USE_PCRE) don't use \( for a literal parenthesis.
+def bre_pvlist_to_regex(text: str) -> str:
+    """BRE `\\(..\\)` grouping -> regular `(..)`, for a whole pvlist text."""
+    return text.replace(r"\(", "(").replace(r"\)", ")")
 
 
 @contextlib.contextmanager
@@ -109,6 +57,7 @@ def run_process(
     startup_time: float = 0.5,
     wait_for: Optional[bytes] = None,
     quiescence_period: float = 0.0,
+    stdin_text: Optional[bytes] = None,
 ):
     """
     Run ``cmd`` and yield a subprocess.Popen instance.
@@ -116,6 +65,10 @@ def run_process(
     Parameters
     ----------
     cmd :
+
+    stdin_text : bytes, optional
+        Written to the process's stdin right after starting it, before waiting for
+        ``wait_for`` (e.g. iocsh commands whose output is what's waited for).
     """
     verbose = True
     logger.info("Running: %s (verbose=%s)", " ".join(cmd), verbose)
@@ -177,6 +130,10 @@ def run_process(
 
     slurp = threading.Thread(daemon=True, target=read_stdout)
     slurp.start()
+
+    if stdin_text:
+        proc.stdin.write(stdin_text)
+        proc.stdin.flush()
 
     # Wait for the "ready" message event, up to ``startup_time`` seconds
     event.wait(startup_time)
@@ -277,21 +234,20 @@ def run_gateway(
     Starts a gateway process with the provided configuration.
 
     The rsrv-based Gateway has no CLI parsing at all: it's driven entirely by iocsh
-    commands fed over stdin, and its listening address/port come from the standard
-    `EPICS_CAS_INTF_ADDR_LIST`/`EPICS_CA_SERVER_PORT` environment variables (matching
-    the pattern used by the repo-root `test_gateway.sh`). ``pvlist`` (a path to a file
-    in the legacy ALIAS/ALLOW/DENY mini-language) is translated into the new JSON route
-    schema via `pvlist_text_to_routes` and loaded with `gateLoadConfig`.
+    commands fed over stdin. This writes a p4p-style JSON configuration with one upstream
+    client ("default", the test IOC on ``ioc_port``) and one server ("gw", on 127.0.0.1 and
+    ``gateway_port``) using ``pvlist`` and ``access``, loads it with ``gateLoadConfig``,
+    then runs ``extra_commands`` and ``gateStart``, and waits for the CA server to start.
 
     Parameters
     ----------
     access : str, optional
-        Path to an access security (ACF) file. If it exists and is non-empty, it's loaded
-        via a `gateLoadAccess` iocsh command, written to stdin before `gateLoadConfig` so
-        `asInitialize` runs before any route/channel can be created.
+        Path to an access security (ACF) file. If it exists and is non-empty, it's the
+        server's "access" file.
 
     pvlist : str, optional
-        Path to a pvlist-mini-language file.  Defaults to ``default_pvlist``.
+        Path to a pvlist file (see `bre_pvlist_to_regex`).  Defaults to ``default_pvlist``.
+        If empty or missing, the server has no pvlist, so it allows every name.
 
     ioc_port : int, optional
         The IOC port number - defaults to ``default_ioc_port``.
@@ -305,7 +261,7 @@ def run_gateway(
 
     stats_prefix : str, optional
         Prefix for the gateway statistics PVs (``<prefix>:vctotal`` etc, see
-        `GatewayStats`), loaded via a `gateInitStats` iocsh command.
+        `GatewayStats`): the server's "statusprefix" is ``<prefix>:``.
 
     put_log_text_addr, put_log_json_addr : str, optional
         ``host:port`` (or whitespace-separated list) of caPutLog network log-server
@@ -324,56 +280,75 @@ def run_gateway(
         sinks above).
 
     extra_commands : list of str, optional
-        Additional iocsh commands, issued after the default client and all of the above are
-        set up but before ``gateLoadConfig`` -- e.g. ``gateCreateClient``/``gateAddPV`` for
-        a second upstream IOC, which the single-client pvlist translation can't express.
+        Additional iocsh commands, issued after ``gateLoadConfig`` and before ``gateStart``
+        -- e.g. ``gateCreateClient``/``gateAddPV gw ...`` for a second upstream IOC.
     """
-    pvlist_text = ""
+    tmp_files = []
+
+    def tmp_file(suffix: str, text: str) -> str:
+        fp = tempfile.NamedTemporaryFile(mode="wt", suffix=suffix, delete=False)
+        fp.write(text)
+        fp.close()
+        tmp_files.append(fp.name)
+        return fp.name
+
+    server: Dict[str, Any] = {
+        "name": "gw",
+        "clients": ["default"],
+        "interface": ["127.0.0.1"],
+        "serverport": gateway_port,
+    }
     if pvlist and os.path.exists(pvlist):
         # latin-1 can decode any byte sequence, matching how custom_environment() writes
         # pvlist_contents (default encoding="latin-1") without risking a UnicodeDecodeError.
         with open(pvlist, "rt", encoding="latin-1") as fp:
             pvlist_text = fp.read()
-    routes = pvlist_text_to_routes(pvlist_text)
+        server["pvlist"] = tmp_file(".pvlist", bre_pvlist_to_regex(pvlist_text))
+    if access and os.path.exists(access) and os.path.getsize(access) > 0:
+        server["access"] = os.path.abspath(access)
+    if stats_prefix:
+        server["statusprefix"] = f"{stats_prefix}:"
+    gateway_config = {
+        "version": 2,
+        "clients": [
+            {
+                "name": "default",
+                "addrlist": "localhost",
+                "autoaddrlist": False,
+                "serverport": ioc_port,
+            }
+        ],
+        "servers": [server],
+    }
 
     env = dict(os.environ)
-    env["EPICS_CA_SERVER_PORT"] = str(gateway_port)
-    env["EPICS_CAS_INTF_ADDR_LIST"] = "localhost"
-
-    config_fp = tempfile.NamedTemporaryFile(mode="wt", suffix=".json", delete=False)
     try:
-        json.dump({"pvs": routes}, config_fp)
-        config_fp.close()
+        config_file = tmp_file(".json", json.dumps(gateway_config, indent=2))
+        startup_commands = ""
+        if put_log_text_addr:
+            startup_commands += f"gateLoadPutLogText {put_log_text_addr} {put_log_text_config} 5.0\n"
+        if put_log_json_addr:
+            startup_commands += f"gateLoadPutLogJson {put_log_json_addr} {put_log_json_config} 5.0\n"
+        if put_log_file:
+            startup_commands += f"gateLoadPutLogFile {put_log_file}\n"
+        startup_commands += f"gateLoadConfig {config_file}\n"
+        for command in extra_commands or []:
+            startup_commands += command + "\n"
+        startup_commands += "gateStart\n"
 
         with run_process(
             [config.gateway_executable],
             env,
             verbose=verbose,
             interactive=True,
-            wait_for=b"epics>",
+            wait_for=b"gateStart: CA server running",
+            startup_time=10.0,
+            stdin_text=startup_commands.encode(),
         ) as proc:
-            assert proc.stdin is not None
-            startup_commands = f"gateCreateClient default localhost 0 {ioc_port}\n"
-            if access and os.path.exists(access) and os.path.getsize(access) > 0:
-                startup_commands += f"gateLoadAccess {access}\n"
-            # After gateLoadAccess (so, if an ACF was loaded, the stats PVs' ASG membership is
-            # registered while access security is already active -- see gate_init_stats_cmd()).
-            if stats_prefix:
-                startup_commands += f"gateInitStats {stats_prefix}\n"
-            if put_log_text_addr:
-                startup_commands += f"gateLoadPutLogText {put_log_text_addr} {put_log_text_config} 5.0\n"
-            if put_log_json_addr:
-                startup_commands += f"gateLoadPutLogJson {put_log_json_addr} {put_log_json_config} 5.0\n"
-            if put_log_file:
-                startup_commands += f"gateLoadPutLogFile {put_log_file}\n"
-            for command in extra_commands or []:
-                startup_commands += command + "\n"
-            startup_commands += f"gateLoadConfig {config_fp.name}\n"
-            proc.stdin.write(startup_commands.encode())
-            proc.stdin.flush()
             yield proc
     finally:
-        os.unlink(config_fp.name)
+        for name in tmp_files:
+            os.unlink(name)
 
 
 @contextlib.contextmanager

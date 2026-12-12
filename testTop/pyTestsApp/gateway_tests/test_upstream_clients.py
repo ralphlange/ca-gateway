@@ -43,7 +43,10 @@ def ioc_with_db(db_text: str, port: int) -> Generator[None, None, None]:
 
 @contextlib.contextmanager
 def two_iocs_and_gateway(gateway_commands: List[str]) -> Generator[None, None, None]:
-    """IOC A and IOC B on different ports, and a gateway with no pvlist routes of its own."""
+    """
+    IOC A and IOC B on different ports, and a gateway whose server ("gw") has no pvlist:
+    only the routes the test adds with ``gateAddPV gw ...``.
+    """
     with (
         ioc_with_db(IOC_A_DB, IOC_A_PORT),
         ioc_with_db(IOC_B_DB, IOC_B_PORT),
@@ -61,9 +64,9 @@ def get_value(pvname: str):
 
 def assert_upstream_unreachable(pvname: str):
     """
-    No value for ``pvname`` must come through the gateway. (The gateway answers the search
-    for any route-matched name, but then holds the claim waiting for the upstream connection,
-    so the downstream connect normally just times out.)
+    No value for ``pvname`` must come through the gateway. (The gateway only answers a
+    search once the upstream channel is connected, so the downstream connect normally just
+    times out.)
     """
     chid = epics.ca.create_channel(pvname)
     try:
@@ -79,9 +82,7 @@ def assert_upstream_unreachable(pvname: str):
 
 def assert_upstream_connected_count(expected: int):
     """
-    The gateway's own count of upstream-connected channels (gateInitStats PVs). The long
-    connect timeout covers rsrv still being busy with a previous claim's wait for an upstream
-    connection that never comes (gate_wait_channel_ready(), up to 10 s).
+    The gateway's own count of upstream-connected channels (the server's statistics PVs).
     """
     chid = epics.ca.create_channel("gwtest:connected")
     try:
@@ -97,11 +98,11 @@ def test_clients_on_different_ports():
         [
             f"gateCreateClient clientA localhost 0 {IOC_A_PORT}",
             f"gateCreateClient clientB localhost 0 {IOC_B_PORT}",
-            'gateAddPV "^mcA:val$" clientA DEFAULT',
-            'gateAddPV "^mcB:val$" clientB DEFAULT',
+            'gateAddPV gw "^mcA:val$" clientA DEFAULT 0 ""',
+            'gateAddPV gw "^mcB:val$" clientB DEFAULT 0 ""',
             # Crossed routes: each name lives only on the *other* client's IOC.
-            'gateAddPV "^mcB:other$" clientA DEFAULT',
-            'gateAddPV "^mcA:other$" clientB DEFAULT',
+            'gateAddPV gw "^mcB:other$" clientA DEFAULT 0 ""',
+            'gateAddPV gw "^mcA:other$" clientB DEFAULT 0 ""',
         ]
     ):
         assert get_value("mcA:val") == 1
@@ -116,9 +117,9 @@ def test_client_definition_order_irrelevant():
     with two_iocs_and_gateway(
         [
             f"gateCreateClient clientB localhost 0 {IOC_B_PORT}",
-            'gateAddPV "^mcB:val$" clientB DEFAULT',
+            'gateAddPV gw "^mcB:val$" clientB DEFAULT 0 ""',
             f"gateCreateClient clientA localhost 0 {IOC_A_PORT}",
-            'gateAddPV "^mcA:val$" clientA DEFAULT',
+            'gateAddPV gw "^mcA:val$" clientA DEFAULT 0 ""',
         ]
     ):
         assert get_value("mcB:val") == 2
@@ -137,8 +138,8 @@ def test_empty_addr_list_ignores_process_env(monkeypatch: pytest.MonkeyPatch):
         [
             f"gateCreateClient explicit localhost 0 {IOC_A_PORT}",
             'gateCreateClient empty "" 0 0',
-            'gateAddPV "^mcA:val$" explicit DEFAULT',
-            'gateAddPV "^mcA:other$" empty DEFAULT',
+            'gateAddPV gw "^mcA:val$" explicit DEFAULT 0 ""',
+            'gateAddPV gw "^mcA:other$" empty DEFAULT 0 ""',
         ]
     ):
         assert get_value("mcA:val") == 1

@@ -267,7 +267,7 @@ def test_permissions_by_user_direct(
             """\
             EVALUATION ORDER ALLOW, DENY
             ioc:.*            ALLOW
-            ioc:HUGO:ENUM      DENY FROM example.com
+            ioc:HUGO:ENUM      DENY FROM 192.0.2.1
             """,
             True,
             id="deny_others",
@@ -279,6 +279,9 @@ def test_permissions_with_deny(
 ):
     allow_pv = "ioc:HUGO:AI"
     deny_pv = "ioc:HUGO:ENUM"
+    # DENY FROM matches the client's IP address (host names are resolved when the pvlist is
+    # loaded, as in p4p): "localhost" is 127.0.0.1, which is where this client connects
+    # from; "deny_others" uses a documentation address (TEST-NET-1) to stay off DNS.
     host_to_check = "localhost"
 
     # pvlist_contents = with_pvlist_header(pvlist_contents)

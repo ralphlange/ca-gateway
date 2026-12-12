@@ -48,6 +48,9 @@ void rsrv_online_notify_task(void *pParm)
     int                         status;
     ca_uint32_t                 beaconCounter = 0;
     int *lastError;
+    /* GATEWAY PATCH: one beacon per distinct server port (interfaces may have their own) */
+    unsigned short *ports;
+    unsigned nports = 0, p;
 
     taskwdInsert (epicsThreadGetIdSelf(),NULL,NULL);
 
@@ -73,6 +76,18 @@ void rsrv_online_notify_task(void *pParm)
     msg.m_count = htons (ca_server_port);
     msg.m_dataType = htons (CA_MINOR_PROTOCOL_REVISION);
 
+    /* GATEWAY PATCH: servers is read-only once this thread runs */
+    ports = callocMustSucceed(ellCount(&servers) + 1, sizeof(*ports), "rsrv_online_notify_task ports");
+    {
+        ELLNODE *cur;
+        for (cur = ellFirst(&servers); cur; cur = ellNext(cur)) {
+            unsigned short port = CONTAINER(cur, rsrv_iface_config, node)->tcpAddr.ia.sin_port;
+            for (p = 0; p < nports && ports[p] != port; p++) {}
+            if (p == nports) ports[nports++] = port;
+        }
+        if (nports == 0) ports[nports++] = htons(ca_server_port);
+    }
+
     /* beaconAddrList should not change after rsrv_init(), which then starts this thread */
     lastError = callocMustSucceed(ellCount(&beaconAddrList), sizeof(*lastError), "rsrv_online_notify_task lastError");
 
@@ -86,8 +101,11 @@ void rsrv_online_notify_task(void *pParm)
         for(i=0, cur=ellFirst(&beaconAddrList); cur; i++, cur=ellNext(cur))
         {
             osiSockAddrNode *pAddr = CONTAINER(cur, osiSockAddrNode, node);
+            for (p = 0, status = 0; p < nports && status >= 0; p++) { /* GATEWAY PATCH */
+                msg.m_count = ports[p];
             status = sendto (beaconSocket, (char *)&msg, sizeof(msg), 0,
                              &pAddr->addr.sa, sizeof(pAddr->addr));
+            }
             if (status < 0) {
                 int err = SOCKERRNO;
                 if(err != lastError[i]) {
@@ -135,5 +153,6 @@ void rsrv_online_notify_task(void *pParm)
     cantProceed("Unreachable.  Perpetual thread.");
 
     free(lastError);
+    free(ports); /* GATEWAY PATCH */
     taskwdRemove(0);
 }

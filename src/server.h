@@ -102,6 +102,8 @@ typedef struct client {
   unsigned              recvBytesToDrain;
   unsigned              priority;
   char                  disconnect; /* disconnect detected */
+  /* GATEWAY PATCH: the interface this client came in through (set before its thread runs) */
+  struct rsrv_iface_config *iface;
 } client;
 
 /* Channel state shows which struct client list a
@@ -156,7 +158,7 @@ struct event_ext {
     char                    modified;   /* mod & ev flw ctrl enbl */
 };
 
-typedef struct {
+typedef struct rsrv_iface_config { /* GATEWAY PATCH: named, for client::iface */
     ELLNODE node;
     osiSockAddr tcpAddr, /* TCP listener endpoint */
                 udpAddr, /* UDP name unicast receiver endpoint */
@@ -166,6 +168,14 @@ typedef struct {
 
     unsigned int startbcast:1;
 } rsrv_iface_config;
+
+/* GATEWAY PATCH: interfaces may have their own port ("addr:port" in EPICS_CAS_INTF_ADDR_LIST;
+ * one without a port gets ca_udp_port there), used for their TCP and UDP sockets alike.
+ * RSRV_CLIENT_PORT is the TCP port of the interface a client came in through. */
+#define RSRV_IFACE_OWN_PORT(paddr) \
+    ((paddr)->ia.sin_port != 0 && (paddr)->ia.sin_port != htons(ca_udp_port))
+#define RSRV_CLIENT_PORT(pclient) \
+    ((pclient)->iface ? ntohs((pclient)->iface->tcpAddr.ia.sin_port) : ca_server_port)
 
 enum ctl {ctlInit, ctlRun, ctlPause, ctlExit};
 

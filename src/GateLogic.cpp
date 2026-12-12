@@ -2,6 +2,7 @@
 #include "gate_db_interface.h"
 #include "GateFormat.h"
 #include "GateQueue.h"
+#include "GateConfig.h"
 #include <string>
 #include <map>
 #include <vector>
@@ -14,6 +15,7 @@
 #include <deque>
 #include <functional>
 #include <set>
+#include <tuple>
 #include <epicsThread.h>
 #include <epicsString.h>
 #include <iostream>
@@ -24,6 +26,9 @@
 #include <epicsTimer.h>
 #include <epicsEvent.h>
 #include <epicsStdio.h>
+#include <osiSock.h>
+#include <envDefs.h>
+#include <caProto.h> // CA_SERVER_PORT
 // caPutLog support (gateLoadPutLogText/gateLoadPutLogJson) is only compiled in when CAPUTLOG
 // is set in RELEASE.local -- see src/Makefile, which turns that into -DWITH_CAPUTLOG. Without
 // it, gate_load_put_log_text_cmd()/gate_load_put_log_json_cmd() (below, outside this #ifdef)
@@ -37,7 +42,6 @@
 #endif
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
-#include <yajl_parse.h>
 
 struct GateData {
     int dbrType;
@@ -188,14 +192,29 @@ private:
 // callback; defined below (after GateChannel) since it operates on a complete GateChannel.
 static void ca_conn_cb(struct connection_handler_args args);
 
+// One upstream channel: a chid in one GateClient's context, keyed by (client name, upstream PV
+// name) in `channels`, so every server and every downstream name that resolves to the same
+// upstream PV through the same client shares one connection and one set of subscriptions.
+// What a downstream client actually holds is a GateView (below), which adds the server, the
+// downstream name and the access-security group/level of the route it was claimed through.
 struct GateChannel {
-    std::string name;
+    std::string clientName;
+    std::string upstreamName;
     chid caChid;
-    ASMEMBERPVT asMember;
     // The owning GateClient's context; see CaContextGuard. GateClients are never destroyed
     // while the gateway runs (gate_create_client_cmd() refuses to redefine one), so this
     // stays valid for the channel's whole lifetime.
     ca_client_context* caCtx;
+
+    // Lifetime bookkeeping, all guarded by channelsMutex. A UDP search creates the channel (so
+    // the upstream connect starts right away), but only a claim binds it to a GateView. Views
+    // are never destroyed, so a bound channel lives as long as the gateway; one that was never
+    // bound is removed by the sweep once nobody has searched for it for g_unsubscribeDelay
+    // (see sweep_idle_subscriptions()). probeRefs counts claims currently waiting for one of
+    // several candidate channels to connect: those must not be removed under them.
+    bool bound = false;
+    int probeRefs = 0;
+    std::chrono::steady_clock::time_point lastTouched = std::chrono::steady_clock::now();
 
     // Created with make_shared (get_or_create_mask_sub_locked()); shared_from_this() lets a
     // deferred property-change delivery (MetaRefreshCtx) keep its MaskSub alive even if the
@@ -262,20 +281,45 @@ struct GateChannel {
     std::condition_variable readyCv;
     bool ready = false;
 
-    GateChannel(const char* name, const char* upstream_name, const char* as_group, ca_client_context* ctx)
-        : name(name), caChid(NULL), asMember(NULL), caCtx(ctx) {
+    GateChannel(const std::string& client_name, const std::string& upstream_name, ca_client_context* ctx)
+        : clientName(client_name), upstreamName(upstream_name), caChid(NULL), caCtx(ctx) {
         CaContextGuard guard(caCtx);
-        ca_create_channel(upstream_name, ca_conn_cb, this, 20, &caChid);
-        long as_status = asAddMember(&asMember, as_group);
-        if (as_status && as_status != S_asLib_asNotActive)
-            errlogPrintf("GateChannel: asAddMember('%s', as_group='%s') failed (status=%ld)\n",
-                         name, as_group, as_status);
+        ca_create_channel(upstream_name.c_str(), ca_conn_cb, this, 20, &caChid);
     }
 };
 
-static std::map<std::string, std::shared_ptr<GateChannel>> channels;
+// Keyed by (client name, upstream PV name). Guarded by channelsMutex, as are `clients`, the
+// GateChannel lifetime fields above and `views`.
+typedef std::pair<std::string, std::string> ChannelKey;
+static std::map<ChannelKey, std::shared_ptr<GateChannel>> channels;
 static std::mutex channelsMutex;
 static std::map<std::string, std::shared_ptr<GateClient>> clients;
+
+// Signaled (under g_connMutex) whenever an upstream channel connects: a claim whose route has
+// several candidate clients waits on it for the first of them to connect.
+static std::mutex g_connMutex;
+static std::condition_variable g_connCv;
+
+// Set from the configuration's top-level "readOnly": every downstream put is refused.
+static std::atomic<bool> g_readOnly{false};
+
+struct GateServer;
+
+// What rsrv's shim holds as a channel handle (gateShim.c's dbChannelGate::gateHandle) for a
+// real, upstream-backed PV: one downstream name, as claimed through one server, bound to the
+// upstream channel and the access-security group/level the matching route resolved to. Keyed
+// by all of these, so a route edited at runtime gives later claims a new view while existing
+// ones keep theirs. Never destroyed (rsrv may hold handles until its clients disconnect).
+struct GateView {
+    GateServer* server;
+    std::string name;
+    std::shared_ptr<GateChannel> chan;
+    std::string asg;
+    int asl;
+    ASMEMBERPVT asMember = NULL;
+};
+typedef std::tuple<const GateServer*, std::string, const GateChannel*, std::string, int> ViewKey;
+static std::map<ViewKey, std::unique_ptr<GateView>> views;
 
 // Hands one event for `owner` to its client's queue -- or, if that client somehow has no event
 // context, falls back to delivering inline (the pre-queue behavior). `data` may be null for a
@@ -315,6 +359,9 @@ struct GateStatEntry {
     short precision = 0;   // ditto
     ASMEMBERPVT asMember = NULL;
     double lastValue = -1;
+    // The servers this entry is visible on (gateInitStats/"statusprefix" per server; several
+    // servers may share one prefix, and so one entry).
+    std::set<const GateServer*> servers;
 
     struct Sub {
         void (*cb)(void*, void*, int, void*);
@@ -763,8 +810,8 @@ static void gate_trap_write_cb(asTrapWriteMessage* pmessage, int after) {
     if (!dbch) return;
     void* handle = gate_handle_from_dbchannel(dbch);
     if (!handle || is_stat_handle(handle)) return; // statistics PVs are read-only, never trapped
-    GateChannel* gchan = (GateChannel*)handle;
-    int nativeCaType = gate_native_ca_type(gchan);
+    GateChannel* gchan = ((GateView*)handle)->chan.get();
+    int nativeCaType = gate_native_ca_type(handle);
     int canonical = gate_dbr_to_dbf(nativeCaType >= 0 ? nativeCaType : DBR_DOUBLE);
     int realDbf = gate_dbf_to_real_dbf(canonical);
 
@@ -780,7 +827,7 @@ static void gate_trap_write_cb(asTrapWriteMessage* pmessage, int after) {
         // Bracket multi-element values based on the channel's own dimensionality (NELM > 1),
         // not this event's current count, matching the old Gateway's gdd_to_log_string()
         // (which branched on the gdd's dimension(), not its element count).
-        pld->is_array = gate_native_count(gchan) > 1;
+        pld->is_array = gate_native_count(handle) > 1;
 
         long maxElems = gate_putlog_max_array_size(pld->type);
         long oldCount = 0;
@@ -840,19 +887,88 @@ static void gate_trap_write_cb(asTrapWriteMessage* pmessage, int after) {
 }
 #endif // WITH_CAPUTLOG
 
+// One route of a server: one pvlist line (ALLOW/ALIAS/DENY), or one entry of a server's JSON
+// "pvs" list, or one gateAddPV/gateAddDeny command. Matching follows p4p's gateway (see
+// match_routes_locked()): every pattern must match the whole name, a matching DENY always
+// wins, and otherwise the last matching ALLOW/ALIAS route decides.
 struct Route {
-    pcre2_code* re;
-    std::string client_name;
-    std::string as_group;
-    std::string target; // optional PCRE2 $1-style rewrite of the upstream name; empty = same name
-    // A DENY route (legacy pvlist DENY/DENY FROM, not ASG/UAG/HAG): controls whether a channel
-    // can be claimed at all, not read/write rights on an existing one. deny=false for ordinary
-    // ALLOW/ALIAS routes.
+    std::string pattern;   // as given, for reports
+    pcre2_code* re = NULL; // compiled as "(?:pattern)\z", PCRE2_ANCHORED: a full match
     bool deny = false;
-    std::vector<std::string> deny_hosts; // deny==true && empty => blanket; else DENY FROM list
+    // ALLOW/ALIAS only:
+    std::string client;    // empty: all of the server's clients, first to connect wins
+    std::string asg = "DEFAULT";
+    int asl = 0;
+    std::string target;    // PCRE2 substitution ("$1"-style); empty: the downstream name
+    // DENY only: empty = blanket deny; otherwise DENY FROM these peer IPv4 addresses
+    // (network byte order), resolved from host names when the route was added.
+    std::vector<unsigned int> denyAddrs;
+    std::vector<std::string> denyHosts; // as given, for reports
+    Route() = default;
+    Route(const Route&) = delete;
+    Route& operator=(const Route&) = delete;
+    ~Route() { if (re) pcre2_code_free(re); }
 };
-static std::vector<Route> routes;
+
+// One downstream CA server: a set of interfaces rsrv listens on, on the server's own port, the
+// upstream clients its routes may use, and its routes. Created before gateStart (which
+// configures rsrv from all servers' interfaces) and never destroyed. A request belongs to the
+// server that owns the rsrv interface (address and port) it came in through (see
+// server_for_local()).
+struct GateServer {
+    std::string name;
+    std::vector<std::string> interfaces;   // as configured
+    std::vector<unsigned int> ifaceAddrs;  // resolved, network byte order; 0 = wildcard
+    std::vector<std::string> clients;      // in configured order
+    std::string beaconAddrList;
+    bool autoBeacon = true;
+    std::vector<std::string> ignoreAddrs;
+    int port = 0;                          // 0: rsrv's default (default_server_port())
+    // Guarded by routesMutex. A server whose routes were never configured (no "pvlist" or
+    // "pvs", no route command) allows everything, as p4p's default pvlist ".* ALLOW";
+    // once configured, even an empty list (e.g. after gateClearRoutes) denies everything.
+    std::vector<std::shared_ptr<Route>> routes;
+    bool explicitRoutes = false;
+};
+static std::map<std::string, std::unique_ptr<GateServer>> servers; // guarded by serversMutex
+static std::mutex serversMutex;
 static std::mutex routesMutex;
+
+// Filled by gate_start() before rsrv starts, read-only afterwards. Keyed by (interface address,
+// port), both as rsrv's interface TCP endpoint has them: network-order address (0 for the
+// wildcard), host-order port. A server on rsrv's default port is keyed with port 0, as rsrv may
+// have to move the default port to a random one if it's taken.
+static std::atomic<bool> g_started{false};
+typedef std::pair<unsigned int, unsigned short> IfaceKey;
+static std::map<IfaceKey, GateServer*> g_ifaceServers;
+
+// rsrv's default server port, by its own rule: EPICS_CAS_SERVER_PORT, else EPICS_CA_SERVER_PORT.
+// An interface on any other port gets its own (a GATEWAY PATCH in the vendored rsrv).
+static unsigned short default_server_port() {
+    if (envGetConfigParamPtr(&EPICS_CAS_SERVER_PORT))
+        return envGetInetPortConfigParam(&EPICS_CAS_SERVER_PORT, (unsigned short)CA_SERVER_PORT);
+    return envGetInetPortConfigParam(&EPICS_CA_SERVER_PORT, (unsigned short)CA_SERVER_PORT);
+}
+
+static unsigned short effective_port(const GateServer& srv) {
+    return srv.port ? (unsigned short)srv.port : default_server_port();
+}
+
+static GateServer* find_server(const std::string& name) {
+    std::lock_guard<std::mutex> lock(serversMutex);
+    auto it = servers.find(name);
+    return it == servers.end() ? nullptr : it->second.get();
+}
+
+// The server owning the rsrv interface whose TCP endpoint is `local`:`localPort` (network-order
+// address, host-order port; see gateShim.c's gate_current_client_addrs()): the server on that
+// address and port, else the one on that address and rsrv's default port.
+static GateServer* server_for_local(unsigned int local, unsigned short localPort) {
+    if (!g_started.load(std::memory_order_acquire)) return nullptr;
+    auto it = g_ifaceServers.find(IfaceKey(local, localPort));
+    if (it == g_ifaceServers.end()) it = g_ifaceServers.find(IfaceKey(local, 0));
+    return it == g_ifaceServers.end() ? nullptr : it->second;
+}
 
 // Metadata refresh is always async (ca_array_get_callback, never a blocking ca_pend_io call):
 // this is triggered from a CA callback (ca_event_cb) that itself runs on libca's
@@ -1047,6 +1163,11 @@ static void ca_conn_cb(struct connection_handler_args args) {
             std::lock_guard<std::mutex> lock(gchan->readyMutex);
             gchan->readyCv.notify_all();
         }
+        {
+            // For a claim waiting for the first of several candidate clients to connect.
+            std::lock_guard<std::mutex> lock(g_connMutex);
+            g_connCv.notify_all();
+        }
     }
     // A connection-state transition is itself an upstream-originated event (no value payload,
     // hence size 0 -- it doesn't contribute to the upstream volume rate, only the event rate).
@@ -1068,14 +1189,42 @@ static void ca_conn_cb(struct connection_handler_args args) {
 // ca_conn_cb()/ca_event_cb() take maskMutex/msub->mtx/readyMutex. Holding the removed
 // MaskSubs' shared_ptrs until it has returned keeps a callback still running for one of them
 // from touching freed memory.
+//
+// It also removes upstream channels that a UDP search created but no claim ever bound (see
+// gate_channel_exists()), once nobody has searched for them for g_unsubscribeDelay: a search
+// for a name the routes allow but no IOC has, or one a client found but never connected to.
+// Such a channel has no views and no subscriptions; it is erased from `channels` under
+// channelsMutex (so nothing can find, bind or count it any more) and cleared afterwards
+// without it -- ca_clear_channel() waits for the channel's callbacks in progress, and
+// ca_conn_cb() takes channelsMutex through notify_stats_changed().
 static void sweep_idle_subscriptions() {
     auto now = std::chrono::steady_clock::now();
     auto delay = std::chrono::duration<double>(g_unsubscribeDelay.load());
     std::vector<std::shared_ptr<GateChannel>> chans;
+    std::vector<std::shared_ptr<GateChannel>> unused;
     {
         std::lock_guard<std::mutex> lock(channelsMutex);
         chans.reserve(channels.size());
-        for (auto& kv : channels) chans.push_back(kv.second);
+        for (auto it = channels.begin(); it != channels.end(); ) {
+            GateChannel* c = it->second.get();
+            if (!c->bound && c->probeRefs == 0 && c->downstreamRefs.load() == 0 &&
+                now - c->lastTouched >= delay) {
+                unused.push_back(it->second);
+                it = channels.erase(it);
+                continue;
+            }
+            chans.push_back(it->second);
+            ++it;
+        }
+    }
+    for (auto& c : unused) {
+        CaContextGuard guard(c->caCtx);
+        ca_clear_channel(c->caChid);
+        ca_flush_io();
+    }
+    if (!unused.empty()) {
+        unused.clear();
+        notify_stats_changed(); // "pvtotal"/"connected"/"inactive" may have changed
     }
     for (auto& gchan : chans) {
         std::vector<std::shared_ptr<GateChannel::MaskSub>> dropped;
@@ -1178,126 +1327,244 @@ void gate_shutdown(void) {
 }
 
 
+// The outcome of matching a downstream name against a server's routes.
 struct RouteMatch {
-    bool has_allow = false;
-    bool denied = false; // blanket DENY, or DENY FROM matching the given hostname
-    const Route* allow_route = nullptr; // valid only while routesMutex is held
+    bool allowed = false;
+    std::string upstream; // name to search for upstream (ALIAS target applied)
+    std::string client;   // empty: any of the server's clients
+    std::string asg = "DEFAULT";
+    int asl = 0;
 };
 
-// Scans *all* routes matching `name` (not first-match) and combines them: a blanket DENY
-// (or a DENY FROM whose host list contains `hostname`) sets denied=true regardless of any
-// ALLOW/ALIAS match, modeling this codebase's only usage of "EVALUATION ORDER ALLOW, DENY"
-// (deny overrides allow when both match a name). `hostname` NULL means "unknown" (the
-// anonymous UDP search path): DENY FROM never matches in that case, since we can't yet tell
-// which client is asking -- only a blanket DENY can hide a name at search time.
-static RouteMatch match_routes_locked(const char* name, const char* hostname) {
+// p4p's PVList.compute(), on this server's routes: if any DENY route matches (a blanket one, or
+// a DENY FROM listing the requesting peer's address), the name is denied. Otherwise the last
+// matching ALLOW/ALIAS route decides, and with none matching the name is denied too -- except
+// that a server whose routes were never configured allows everything (p4p's default pvlist
+// ".* ALLOW").
+// `peer` is the requesting client's IPv4 address (network byte order), 0 if unknown.
+static RouteMatch match_routes_locked(const GateServer* srv, const char* name, unsigned int peer) {
     RouteMatch result;
-    for (const auto& route : routes) {
-        pcre2_match_data* match_data = pcre2_match_data_create_from_pattern(route.re, NULL);
-        int rc = pcre2_match(route.re, (PCRE2_SPTR)name, strlen(name), 0, 0, match_data, NULL);
-        pcre2_match_data_free(match_data);
+    if (!srv->explicitRoutes) {
+        result.allowed = true;
+        result.upstream = name;
+        return result;
+    }
+    const Route* allow = nullptr;
+    size_t len = strlen(name);
+    for (const auto& rp : srv->routes) {
+        const Route& route = *rp;
+        pcre2_match_data* md = pcre2_match_data_create_from_pattern(route.re, NULL);
+        int rc = pcre2_match(route.re, (PCRE2_SPTR)name, len, 0, 0, md, NULL);
+        pcre2_match_data_free(md);
         if (rc < 0) continue;
         if (route.deny) {
-            if (route.deny_hosts.empty()) {
-                result.denied = true;
-            } else if (hostname) {
-                for (const auto& h : route.deny_hosts) {
-                    if (h == hostname) { result.denied = true; break; }
-                }
-            }
+            if (route.denyAddrs.empty()) return result;
+            for (unsigned int a : route.denyAddrs)
+                if (peer && a == peer) return result;
         } else {
-            result.has_allow = true;
-            result.allow_route = &route;
+            allow = &route;
         }
     }
+    if (!allow) return result;
+    result.upstream = name;
+    if (!allow->target.empty()) {
+        PCRE2_UCHAR outbuf[512];
+        PCRE2_SIZE outlen = sizeof(outbuf) / sizeof(PCRE2_UCHAR);
+        int rc = pcre2_substitute(allow->re, (PCRE2_SPTR)name, len, 0,
+                                  PCRE2_SUBSTITUTE_UNSET_EMPTY, NULL, NULL,
+                                  (PCRE2_SPTR)allow->target.c_str(), allow->target.size(),
+                                  outbuf, &outlen);
+        if (rc < 0) {
+            // E.g. a "$3" in a target whose pattern has two groups: deny rather than guess.
+            PCRE2_UCHAR msg[128];
+            pcre2_get_error_message(rc, msg, sizeof(msg));
+            errlogPrintf("gateway: route '%s': target '%s' failed for '%s' (%s), denying\n",
+                         allow->pattern.c_str(), allow->target.c_str(), name, (const char*)msg);
+            return result;
+        }
+        result.upstream.assign((const char*)outbuf, outlen);
+    }
+    result.allowed = true;
+    result.client = allow->client;
+    result.asg = allow->asg;
+    result.asl = allow->asl;
     return result;
 }
 
-// Finds or creates the GateChannel for `name`, but never blocks: the first step of the TCP
-// claim-channel path (see gate_channel_claim()/gate_wait_channel_ready() below), where
-// gateShim.c passes the requesting client's self-reported hostname so a DENY FROM route can
-// hide an otherwise-cached channel from just that client. Routes are re-evaluated even on a
-// channels-map cache hit -- a cache hit must not bypass the per-client DENY FROM check. A new
-// channel only connects upstream; its subscriptions are created once it is claimed.
-void* gate_create_channel_for_client(const char* name, const char* hostname) {
-
-    // Statistics PVs (gateInitStats) are gateway-internal: they bypass route/DENY matching
-    // entirely (they're not upstream-routed PVs at all), which also means the UDP
-    // search-reply path (gate_channel_exists()) and dbNameToAddr()/dbChannel_create() all see
-    // them for free, with no vendored-file or gateShim.c dispatch changes needed.
+// Matches `name` on `srv`, then lists the upstream clients that may serve it: the route's own
+// client if it names one, else all of the server's clients, in configured order. Unknown
+// clients are skipped (gate_add_pv_cmd()/gateCreateServer warned about them).
+static bool resolve_route(const GateServer* srv, const char* name, unsigned int peer,
+                          RouteMatch& m, std::vector<std::string>& candidates) {
     {
-        std::lock_guard<std::mutex> lock(statEntriesMutex);
-        auto sit = statEntries.find(name);
-        if (sit != statEntries.end()) return (void*)sit->second.get();
+        std::lock_guard<std::mutex> lock(routesMutex);
+        m = match_routes_locked(srv, name, peer);
     }
+    if (!m.allowed) return false;
+    if (!m.client.empty()) candidates.push_back(m.client);
+    else candidates = srv->clients;
+    return !candidates.empty();
+}
 
-    GateChannel* result = nullptr;
-    ca_client_context* createdCtx = nullptr;
+// Finds the upstream channel for (client, upstream), creating it -- which starts the upstream
+// search and connect -- if there is none. Caller holds channelsMutex. Returns null if the
+// client doesn't exist; sets `created` if a new channel was made (the caller must then flush
+// the client's context and notify the statistics, after releasing channelsMutex).
+static std::shared_ptr<GateChannel> get_channel_locked(const std::string& client,
+                                                       const std::string& upstream, bool& created) {
+    auto it = channels.find(ChannelKey(client, upstream));
+    if (it != channels.end()) {
+        it->second->lastTouched = std::chrono::steady_clock::now();
+        return it->second;
+    }
+    auto cit = clients.find(client);
+    if (cit == clients.end() || !cit->second->getCtx()) return nullptr;
+    auto gchan = std::make_shared<GateChannel>(client, upstream, cit->second->getCtx());
+    channels[ChannelKey(client, upstream)] = gchan;
+    created = true;
+    return gchan;
+}
+
+static void flush_new_channels(const std::vector<std::shared_ptr<GateChannel>>& created) {
+    if (created.empty()) return;
+    for (auto& c : created) {
+        CaContextGuard guard(c->caCtx);
+        ca_flush_io();
+    }
+    notify_stats_changed(); // a new channel changes "pvtotal"
+}
+
+static bool is_connected(const GateChannel* c) {
+    return c->caChid && ca_state(c->caChid) == cs_conn;
+}
+
+// The view for (srv, name, chan, asg, asl), created on first use. Caller holds channelsMutex.
+static GateView* get_view_locked(GateServer* srv, const std::string& name,
+                                 const std::shared_ptr<GateChannel>& chan, const RouteMatch& m) {
+    ViewKey key(srv, name, chan.get(), m.asg, m.asl);
+    auto it = views.find(key);
+    if (it != views.end()) return it->second.get();
+    std::unique_ptr<GateView> view(new GateView());
+    view->server = srv;
+    view->name = name;
+    view->chan = chan;
+    view->asg = m.asg;
+    view->asl = m.asl;
+    long as_status = asAddMember(&view->asMember, m.asg.c_str());
+    if (as_status && as_status != S_asLib_asNotActive)
+        errlogPrintf("gateway: asAddMember('%s', as_group='%s') failed (status=%ld)\n",
+                     name.c_str(), m.asg.c_str(), as_status);
+    chan->bound = true;
+    GateView* raw = view.get();
+    views[key] = std::move(view);
+    return raw;
+}
+
+// A statistics PV of that name visible on `srv`, if any.
+static GateStatEntry* find_stat(const GateServer* srv, const char* name) {
+    std::lock_guard<std::mutex> lock(statEntriesMutex);
+    auto it = statEntries.find(name);
+    if (it == statEntries.end() || !it->second->servers.count(srv)) return nullptr;
+    return it->second.get();
+}
+
+// How long a claim waits for the first of several candidate clients to connect, matching
+// gate_wait_channel_ready()'s budget.
+static const std::chrono::seconds CLAIM_CONNECT_TIMEOUT(10);
+
+// The claim path (gateShim.c's dbNameToAddr()/dbChannel_create(), on the requesting client's
+// TCP thread): `local` is the address the request arrived on, which selects the server, and
+// `peer` the client's address, for DENY FROM. Routes are re-evaluated on every claim, so a
+// route edited at runtime applies to the next claim.
+//
+// With one candidate client, its channel is bound at once (gate_wait_channel_ready() then
+// waits for data). With several -- a route without a client on a server with several -- the
+// first candidate already connected wins, in configured order; if none is, the claim starts
+// all of them and waits for the first to connect, as p4p's gateway searches all of a server's
+// clients. Usually a UDP search has already started them (gate_channel_exists()).
+void* gate_create_channel_for_client(const char* name, unsigned int local, unsigned short localPort,
+                                     unsigned int peer) {
+    GateServer* srv = server_for_local(local, localPort);
+    if (!srv) return NULL;
+    if (GateStatEntry* stat = find_stat(srv, name)) return (void*)stat;
+
+    RouteMatch m;
+    std::vector<std::string> candidates;
+    if (!resolve_route(srv, name, peer, m, candidates)) return NULL;
+
+    std::vector<std::shared_ptr<GateChannel>> created;
+    std::vector<std::shared_ptr<GateChannel>> chans;
+    GateView* view = nullptr;
     {
         std::lock_guard<std::mutex> lock(channelsMutex);
-        std::lock_guard<std::mutex> rlock(routesMutex);
-        RouteMatch m = match_routes_locked(name, hostname);
-        if (!m.has_allow || m.denied) return NULL;
-
-        auto it = channels.find(name);
-        if (it != channels.end()) return (void*)it->second.get();
-
-        const Route& route = *m.allow_route;
-        std::string upstream_name = name;
-        if (!route.target.empty()) {
-            PCRE2_UCHAR outbuf[512];
-            PCRE2_SIZE outlen = sizeof(outbuf) / sizeof(PCRE2_UCHAR);
-            int rc2 = pcre2_substitute(route.re, (PCRE2_SPTR)name, strlen(name), 0,
-                                       0, NULL, NULL,
-                                       (PCRE2_SPTR)route.target.c_str(), route.target.size(),
-                                       outbuf, &outlen);
-            if (rc2 >= 0) {
-                upstream_name.assign((const char*)outbuf, outlen);
-            } else {
-                errlogPrintf("gate_create_channel: pcre2_substitute failed (%d) for '%s' -> '%s', using unmodified name\n",
-                             rc2, name, route.target.c_str());
+        for (const auto& c : candidates) {
+            bool isNew = false;
+            auto ch = get_channel_locked(c, m.upstream, isNew);
+            if (!ch) continue;
+            if (isNew) created.push_back(ch);
+            chans.push_back(ch);
+        }
+        if (chans.size() == 1) {
+            view = get_view_locked(srv, name, chans[0], m);
+        } else {
+            for (auto& ch : chans) {
+                if (is_connected(ch.get())) { view = get_view_locked(srv, name, ch, m); break; }
             }
+            if (!view)
+                for (auto& ch : chans) ch->probeRefs++;
         }
-        // Unknown client: gate_add_pv_cmd() already warned when the route was added.
-        auto cit = clients.find(route.client_name);
-        if (cit == clients.end() || !cit->second->getCtx()) return NULL;
-        createdCtx = cit->second->getCtx();
-        auto gchan = std::make_shared<GateChannel>(name, upstream_name.c_str(), route.as_group.c_str(), createdCtx);
-        channels[name] = gchan;
-        result = gchan.get();
     }
-    // notify_stats_changed() re-locks channelsMutex itself (via count_channels()) -- must run
-    // only after the lock_guards above have gone out of scope, not while still held.
-    if (createdCtx) {
-        {
-            CaContextGuard guard(createdCtx);
-            ca_flush_io();
-        }
-        notify_stats_changed(); // a new channel changes "pvtotal"
-    }
-    return (void*)result;
-}
+    flush_new_channels(created);
+    if (view || chans.empty()) return (void*)view;
 
-void* gate_create_channel(const char* name) {
-    return gate_create_channel_for_client(name, NULL);
-}
-
-// The UDP search-reply path's yes/no answer: the same route matching as
-// gate_create_channel_for_client() (hostname unknown, so only a blanket DENY hides a name),
-// but without creating anything. Creating the channel here used to mean that a mere search --
-// any client's broadcast, typo or stale configuration -- started an upstream connection and
-// subscription that nothing ever cancelled.
-int gate_channel_exists(const char* name) {
+    // Several candidates, none connected yet: wait for the first. probeRefs keeps the sweep
+    // from removing (and clearing the chid of) any of them meanwhile.
     {
-        std::lock_guard<std::mutex> lock(statEntriesMutex);
-        if (statEntries.count(name)) return 1;
+        std::unique_lock<std::mutex> lk(g_connMutex);
+        g_connCv.wait_for(lk, CLAIM_CONNECT_TIMEOUT, [&]{
+            for (auto& ch : chans) if (is_connected(ch.get())) return true;
+            return false;
+        });
     }
     std::lock_guard<std::mutex> lock(channelsMutex);
-    std::lock_guard<std::mutex> rlock(routesMutex);
-    RouteMatch m = match_routes_locked(name, NULL);
-    if (!m.has_allow || m.denied) return 0;
-    auto cit = clients.find(m.allow_route->client_name);
-    return cit != clients.end() && cit->second->getCtx();
+    for (auto& ch : chans) {
+        if (!view && is_connected(ch.get())) view = get_view_locked(srv, name, ch, m);
+        ch->probeRefs--;
+        ch->lastTouched = std::chrono::steady_clock::now();
+    }
+    return (void*)view;
+}
+
+// The search path's yes/no answer (gateShim.c's dbChannelTest(), from rsrv's UDP and TCP
+// search handlers). Answers yes only once an upstream channel for the name is connected through
+// one of the route's candidate clients; until then it starts them (if not already started) and
+// answers no, and the client's own search retries find it connected -- the behavior of p4p's
+// gateway and of the old CA Gateway, so a name is never advertised that no IOC serves.
+// A channel created here that no claim ever binds is removed by the sweep once nobody has
+// searched for it for gateSetUnsubscribeDelay seconds; no subscription is made before a claim.
+int gate_channel_exists(const char* name, unsigned int local, unsigned short localPort, unsigned int peer) {
+    GateServer* srv = server_for_local(local, localPort);
+    if (!srv) return 0;
+    if (find_stat(srv, name)) return 1;
+
+    RouteMatch m;
+    std::vector<std::string> candidates;
+    if (!resolve_route(srv, name, peer, m, candidates)) return 0;
+
+    std::vector<std::shared_ptr<GateChannel>> created;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(channelsMutex);
+        for (const auto& c : candidates) {
+            bool isNew = false;
+            auto ch = get_channel_locked(c, m.upstream, isNew);
+            if (!ch) continue;
+            if (isNew) created.push_back(ch);
+            if (is_connected(ch.get())) found = true;
+        }
+    }
+    flush_new_channels(created);
+    return found ? 1 : 0;
 }
 
 // Waits briefly for the data subscription's first event, so a channel a downstream client is
@@ -1311,7 +1578,7 @@ int gate_channel_exists(const char* name) {
 // blocking this thread forever.
 void gate_wait_channel_ready(void* handle) {
     if (is_stat_handle(handle)) return; // no async upstream connect to wait for
-    GateChannel* gchan = (GateChannel*)handle;
+    GateChannel* gchan = ((GateView*)handle)->chan.get();
     std::unique_lock<std::mutex> lock(gchan->readyMutex);
     // 10s to match this test suite's own standard wait budget (cond.wait(timeout=10.0)),
     // rather than a shorter, arbitrary value that starts timing out under real system load.
@@ -1330,14 +1597,14 @@ void gate_wait_channel_ready(void* handle) {
 // entries) a DBF_DOUBLE -- there's no upstream chid to ask.
 int gate_native_ca_type(void* handle) {
     if (is_stat_handle(handle)) return ((GateStatEntry*)handle)->isDouble ? DBR_DOUBLE : DBR_LONG;
-    GateChannel* gchan = (GateChannel*)handle;
+    GateChannel* gchan = ((GateView*)handle)->chan.get();
     if (!gchan->caChid || ca_state(gchan->caChid) != cs_conn) return -1;
     return ca_field_type(gchan->caChid);
 }
 
 long gate_native_count(void* handle) {
     if (is_stat_handle(handle)) return 1;
-    GateChannel* gchan = (GateChannel*)handle;
+    GateChannel* gchan = ((GateView*)handle)->chan.get();
     if (!gchan->caChid || ca_state(gchan->caChid) != cs_conn) return 1;
     long count = ca_element_count(gchan->caChid);
     return count > 0 ? count : 1;
@@ -1348,7 +1615,7 @@ long gate_native_count(void* handle) {
 // aren't claim-counted (they're never removed and don't drive their own "active" state).
 void gate_delete_channel(void* channel) {
     if (is_stat_handle(channel)) return;
-    GateChannel* gchan = (GateChannel*)channel;
+    GateChannel* gchan = ((GateView*)channel)->chan.get();
     gchan->downstreamRefs.fetch_sub(1, std::memory_order_relaxed);
     notify_stats_changed();
 }
@@ -1358,7 +1625,7 @@ void gate_delete_channel(void* channel) {
 // don't exist (yet, or any more -- see sweep_idle_subscriptions()). A no-op for statistics PVs.
 void gate_channel_claim(void* handle) {
     if (is_stat_handle(handle)) return;
-    GateChannel* gchan = (GateChannel*)handle;
+    GateChannel* gchan = ((GateView*)handle)->chan.get();
     // Before taking maskMutex -- see sweep_idle_subscriptions().
     gchan->downstreamRefs.fetch_add(1);
     {
@@ -1370,7 +1637,14 @@ void gate_channel_claim(void* handle) {
 
 void* gate_get_as_member(void* handle) {
     if (is_stat_handle(handle)) return (void*)((GateStatEntry*)handle)->asMember;
-    return (void*)((GateChannel*)handle)->asMember;
+    return (void*)((GateView*)handle)->asMember;
+}
+
+// The access security level of the route a channel was claimed through (pvlist ALLOW/ALIAS
+// <asg> <asl>); rsrv passes it to asAddClient() via gateShim.c's asDbGetAsl().
+int gate_get_asl(void* handle) {
+    if (is_stat_handle(handle)) return 0;
+    return ((GateView*)handle)->asl;
 }
 
 // `pfl` mirrors real EPICS Base's db_field_log mechanism: when a monitor event's own
@@ -1405,7 +1679,7 @@ int gate_get_count(void* handle, int buffer_type, void* pbuffer, long* nRequest,
         return gate_format_response(G_S_DBF_LONG, buffer_type, pbuffer, nRequest, 1,
                                      0, 0, stamp, &value, meta);
     }
-    GateChannel* gchan = (GateChannel*)handle;
+    GateChannel* gchan = ((GateView*)handle)->chan.get();
     std::shared_ptr<GateData> data;
     if (pfl) {
         // Non-owning: the caller (ca_event_cb/ca_meta_cb) keeps its own shared_ptr alive for
@@ -1441,7 +1715,8 @@ int gate_get_count(void* handle, int buffer_type, void* pbuffer, long* nRequest,
 
 int gate_put(void* channel, int src_type, const void* psrc, long no_elements) {
     if (is_stat_handle(channel)) return -1; // statistics PVs are read-only
-    GateChannel* gchan = (GateChannel*)channel;
+    if (g_readOnly.load()) return -1;       // "readOnly": true in the configuration
+    GateChannel* gchan = ((GateView*)channel)->chan.get();
     CaContextGuard guard(gchan->caCtx);
     int rc = ca_array_put(src_type, no_elements, gchan->caChid, psrc);
     ca_flush_io();
@@ -1470,8 +1745,8 @@ static void ca_put_notify_cb(struct event_handler_args args) {
 // taken effect", not just "was accepted for delivery".
 void gate_put_notify(void* channel, int src_type, const void* psrc, long no_elements,
                       gate_put_notify_callback* cb, void* user_arg) {
-    if (is_stat_handle(channel)) { cb(user_arg, -1); return; } // statistics PVs are read-only
-    GateChannel* gchan = (GateChannel*)channel;
+    if (is_stat_handle(channel) || g_readOnly.load()) { cb(user_arg, -1); return; } // read-only
+    GateChannel* gchan = ((GateView*)channel)->chan.get();
     CaContextGuard guard(gchan->caCtx);
     auto* ctx = new PutNotifyCtx{cb, user_arg};
     int rc = ca_array_put_callback(src_type, no_elements, gchan->caChid, psrc, ca_put_notify_cb, ctx);
@@ -1502,7 +1777,7 @@ void* gate_add_event(void* channel, gate_event_callback* cb, void* user_arg, voi
         gate_deliver(sub->queue, sub, sub->cb, sub->user_arg, sub->dbchan, nullptr);
         return (void*)sub;
     }
-    GateChannel* gchan = (GateChannel*)channel;
+    GateChannel* gchan = ((GateView*)channel)->chan.get();
     auto* usub = new GateChannel::MaskSub::UserSub{(void (*)(void*, void*, int, void*))cb, user_arg, real_dbchan, nullptr, q};
     // Every new CA monitor subscription gets one immediate delivery of the channel's current
     // value, regardless of whether other subscribers already exist for the same upstream mask
@@ -1592,28 +1867,423 @@ void gate_set_unsubscribe_delay_cmd(double seconds) {
     errlogPrintf("gateSetUnsubscribeDelay: idle upstream subscriptions are cancelled after %g s\n", seconds);
 }
 
-void gate_create_client_cmd(const char* name, const char* addr_list, int auto_addr, int port) {
-    if (!name || !name[0]) {
-        errlogPrintf("gate_create_client_cmd: empty client name, ignoring\n");
-        return;
-    }
-    std::lock_guard<std::mutex> lock(channelsMutex);
-    // Existing channels hold on to their client's CA context, so a client can't be replaced.
-    if (clients.count(name)) {
-        errlogPrintf("gate_create_client_cmd: client '%s' already exists, ignoring\n", name);
-        return;
-    }
-    auto client = std::make_shared<GateClient>(name, addr_list ? addr_list : "", auto_addr != 0, port);
-    if (!client->getCtx()) {
-        errlogPrintf("gate_create_client_cmd: failed to create CA context for client '%s'\n", name);
-        return;
-    }
-    clients[name] = client;
-    errlogPrintf("gate_create_client_cmd: client '%s' created (addr_list='%s' auto_addr=%d port=%d)\n",
-                 name, addr_list ? addr_list : "", auto_addr, port);
+// --- Upstream clients, downstream servers and their routes -------------------------------
+
+static std::vector<std::string> split_list(const char* text) {
+    std::vector<std::string> out;
+    if (!text) return out;
+    std::string t(text);
+    std::replace(t.begin(), t.end(), ',', ' ');
+    std::istringstream iss(t);
+    std::string token;
+    while (iss >> token) out.push_back(token);
+    return out;
 }
 
-// Registers the gateInitStats iocsh command's statistics PVs under "<prefix>:" -- see the
+static std::string join(const std::vector<std::string>& v, const char* sep = " ") {
+    std::string out;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i) out += sep;
+        out += v[i];
+    }
+    return out;
+}
+
+// Resolves a host name or dotted address to an IPv4 address in network byte order.
+static bool resolve_ipv4(const std::string& host, unsigned int& addr) {
+    struct sockaddr_in sa;
+    if (aToIPAddr(host.c_str(), 0, &sa) != 0) return false;
+    addr = sa.sin_addr.s_addr;
+    return true;
+}
+
+extern "C++" bool gate_client_defined(const std::string& name) {
+    std::lock_guard<std::mutex> lock(channelsMutex);
+    return clients.count(name) != 0;
+}
+
+extern "C++" bool gate_server_defined(const std::string& name) {
+    return find_server(name) != nullptr;
+}
+
+extern "C++" bool gate_is_started() {
+    return g_started.load();
+}
+
+extern "C++" void gate_set_read_only(bool readOnly) {
+    g_readOnly.store(readOnly);
+    if (readOnly) errlogPrintf("gateway: read-only, every put is refused\n");
+}
+
+extern "C++" bool gate_create_client(const GateClientSpec& spec, std::string& err) {
+    if (spec.name.empty()) { err = "client without a name"; return false; }
+    std::lock_guard<std::mutex> lock(channelsMutex);
+    // Existing channels hold on to their client's CA context, so a client can't be replaced.
+    if (clients.count(spec.name)) { err = "client '" + spec.name + "' already exists"; return false; }
+    auto client = std::make_shared<GateClient>(spec.name, spec.addrlist, spec.autoaddrlist, spec.port);
+    if (!client->getCtx()) { err = "failed to create a CA context for client '" + spec.name + "'"; return false; }
+    clients[spec.name] = client;
+    errlogPrintf("gateway: client '%s' created (addrlist='%s' autoaddrlist=%d serverport=%d)\n",
+                 spec.name.c_str(), spec.addrlist.c_str(), spec.autoaddrlist ? 1 : 0, spec.port);
+    return true;
+}
+
+void gate_create_client_cmd(const char* name, const char* addr_list, int auto_addr, int port) {
+    GateClientSpec spec;
+    spec.name = name ? name : "";
+    spec.addrlist = addr_list ? addr_list : "";
+    spec.autoaddrlist = auto_addr != 0;
+    spec.port = port;
+    std::string err;
+    if (!gate_create_client(spec, err)) errlogPrintf("gateCreateClient: %s\n", err.c_str());
+}
+
+// Builds a GateServer from its spec (resolving the interfaces), without registering it.
+static std::unique_ptr<GateServer> build_server(const GateServerSpec& spec, std::string& err) {
+    std::unique_ptr<GateServer> srv(new GateServer());
+    srv->name = spec.name;
+    if (srv->name.empty()) { err = "server without a name"; return nullptr; }
+    srv->interfaces = spec.interfaces;
+    if (srv->interfaces.empty()) srv->interfaces.push_back("0.0.0.0");
+    for (const auto& iface : srv->interfaces) {
+        unsigned int a;
+        if (!resolve_ipv4(iface, a)) {
+            err = "server '" + spec.name + "': can't resolve interface '" + iface + "'";
+            return nullptr;
+        }
+        if (std::find(srv->ifaceAddrs.begin(), srv->ifaceAddrs.end(), a) == srv->ifaceAddrs.end())
+            srv->ifaceAddrs.push_back(a);
+    }
+    srv->clients = spec.clients;
+    srv->beaconAddrList = spec.addrlist;
+    srv->autoBeacon = spec.autoaddrlist;
+    srv->ignoreAddrs = spec.ignoreaddr;
+    srv->port = spec.port;
+    return srv;
+}
+
+// Checks a new server against others. rsrv binds one TCP and UDP socket per interface, each on
+// its server's port, so no two servers may share an address *and* port. rsrv refuses the
+// wildcard address next to any other interface address, whatever the ports, so a server on
+// 0.0.0.0 must be the only one (and can't have other interfaces).
+static bool check_server(const GateServer& srv, const std::vector<const GateServer*>& others,
+                         std::string& err) {
+    bool wildcard = std::find(srv.ifaceAddrs.begin(), srv.ifaceAddrs.end(), 0u) != srv.ifaceAddrs.end();
+    if (wildcard && srv.ifaceAddrs.size() > 1) {
+        err = "server '" + srv.name + "': the wildcard interface 0.0.0.0 can't be combined with others";
+        return false;
+    }
+    for (const GateServer* op : others) {
+        const GateServer& o = *op;
+        if (o.name == srv.name) { err = "server '" + srv.name + "' already exists"; return false; }
+        bool oWildcard = std::find(o.ifaceAddrs.begin(), o.ifaceAddrs.end(), 0u) != o.ifaceAddrs.end();
+        if (wildcard || oWildcard) {
+            err = "server '" + srv.name + "' and server '" + o.name +
+                  "': a server on the wildcard interface 0.0.0.0 must be the only server";
+            return false;
+        }
+        for (unsigned int a : srv.ifaceAddrs) {
+            if (std::find(o.ifaceAddrs.begin(), o.ifaceAddrs.end(), a) != o.ifaceAddrs.end()) {
+                err = "server '" + srv.name + "': an interface is already used by server '" + o.name +
+                      "' on the same port (" + std::to_string(effective_port(srv)) + ")";
+                return false;
+            }
+        }
+        if (effective_port(srv) != effective_port(o)) continue;
+    }
+    return true;
+}
+
+// Dry run of gate_create_server() for a whole list of new servers (gateLoadConfig checks them
+// all before creating any): each against the existing servers and the ones before it.
+extern "C++" bool gate_check_servers(const std::vector<GateServerSpec>& specs, std::vector<std::string>& errors) {
+    std::lock_guard<std::mutex> lock(serversMutex);
+    std::vector<std::unique_ptr<GateServer>> built;
+    std::vector<const GateServer*> others;
+    for (const auto& kv : servers) others.push_back(kv.second.get());
+    bool ok = true;
+    for (const auto& spec : specs) {
+        std::string err;
+        auto srv = build_server(spec, err);
+        if (!srv || !check_server(*srv, others, err)) {
+            errors.push_back(err);
+            ok = false;
+            continue;
+        }
+        others.push_back(srv.get());
+        built.push_back(std::move(srv));
+    }
+    return ok;
+}
+
+extern "C++" bool gate_create_server(const GateServerSpec& spec, std::string& err) {
+    if (g_started.load()) { err = "server '" + spec.name + "': servers can't be added after gateStart"; return false; }
+    auto srv = build_server(spec, err);
+    if (!srv) return false;
+    std::lock_guard<std::mutex> lock(serversMutex);
+    std::vector<const GateServer*> others;
+    for (const auto& kv : servers) others.push_back(kv.second.get());
+    if (!check_server(*srv, others, err)) return false;
+    for (const auto& c : srv->clients)
+        if (!gate_client_defined(c))
+            errlogPrintf("gateway: warning: server '%s' uses client '%s', which doesn't exist (yet)\n",
+                         spec.name.c_str(), c.c_str());
+    errlogPrintf("gateway: server '%s' created (interface='%s' clients='%s' serverport=%d)\n",
+                 spec.name.c_str(), join(srv->interfaces).c_str(), join(srv->clients).c_str(), spec.port);
+    servers[spec.name] = std::move(srv);
+    return true;
+}
+
+void gate_create_server_cmd(const char* name, const char* interfaces, const char* client_list,
+                            const char* addr_list, int auto_addr, int port) {
+    GateServerSpec spec;
+    spec.name = name ? name : "";
+    spec.interfaces = split_list(interfaces);
+    spec.clients = split_list(client_list);
+    spec.addrlist = addr_list ? addr_list : "";
+    spec.autoaddrlist = auto_addr != 0;
+    spec.port = port;
+    std::string err;
+    if (!gate_create_server(spec, err)) errlogPrintf("gateCreateServer: %s\n", err.c_str());
+}
+
+// Compiles a route pattern to match whole names only, as p4p does ("^(?:pattern)$").
+// Returns null and sets `err` if it doesn't compile; `captures` receives its group count.
+extern "C++" pcre2_code* gate_compile_pattern(const std::string& pattern, int* captures, std::string& err) {
+    int error;
+    PCRE2_SIZE offset;
+    // The pattern on its own first: its errors (e.g. an unclosed '[') would otherwise be
+    // reported against the wrapper.
+    pcre2_code* re = pcre2_compile((PCRE2_SPTR)pattern.c_str(), PCRE2_ZERO_TERMINATED, 0,
+                                   &error, &offset, NULL);
+    if (re) {
+        pcre2_code_free(re);
+        std::string full = "(?:" + pattern + ")\\z";
+        re = pcre2_compile((PCRE2_SPTR)full.c_str(), PCRE2_ZERO_TERMINATED, PCRE2_ANCHORED,
+                           &error, &offset, NULL);
+    }
+    if (!re) {
+        PCRE2_UCHAR msg[128];
+        pcre2_get_error_message(error, msg, sizeof(msg));
+        err = "bad pattern '" + pattern + "': " + (const char*)msg;
+        return NULL;
+    }
+    if (captures) {
+        uint32_t n = 0;
+        pcre2_pattern_info(re, PCRE2_INFO_CAPTURECOUNT, &n);
+        *captures = (int)n;
+    }
+    return re;
+}
+
+static std::shared_ptr<Route> make_route(const GateRouteSpec& spec, std::string& err) {
+    std::shared_ptr<Route> route(new Route());
+    route->pattern = spec.pattern;
+    route->re = gate_compile_pattern(spec.pattern, NULL, err);
+    if (!route->re) return nullptr;
+    route->deny = spec.deny;
+    if (spec.deny) {
+        for (const auto& h : spec.hosts) {
+            unsigned int a;
+            if (!resolve_ipv4(h, a)) {
+                err = "DENY FROM: can't resolve host '" + h + "'";
+                return nullptr;
+            }
+            route->denyAddrs.push_back(a);
+            route->denyHosts.push_back(h);
+        }
+    } else {
+        route->client = spec.client;
+        route->asg = spec.asg.empty() ? "DEFAULT" : spec.asg;
+        route->asl = spec.asl;
+        route->target = spec.target;
+    }
+    return route;
+}
+
+static void describe_route(const Route& r, std::string& out) {
+    out = r.pattern;
+    if (r.deny) {
+        out += " DENY";
+        if (!r.denyHosts.empty()) out += " FROM " + join(r.denyHosts);
+        return;
+    }
+    out += r.target.empty() ? " ALLOW" : " ALIAS " + r.target;
+    out += " " + r.asg + " " + std::to_string(r.asl);
+    if (!r.client.empty()) out += " (client " + r.client + ")";
+}
+
+// Appends routes to a server, all or none: every route is checked (pattern, DENY FROM hosts)
+// before any is added. Takes effect for the next search or claim.
+extern "C++" bool gate_add_routes(const std::string& server, const std::vector<GateRouteSpec>& specs, std::string& err) {
+    GateServer* srv = find_server(server);
+    if (!srv) { err = "unknown server '" + server + "'"; return false; }
+    std::vector<std::shared_ptr<Route>> built;
+    for (const auto& spec : specs) {
+        auto r = make_route(spec, err);
+        if (!r) return false;
+        if (!r->deny && !r->client.empty() && !gate_client_defined(r->client))
+            errlogPrintf("gateway: warning: route '%s' on server '%s' uses client '%s', which doesn't exist (yet)\n",
+                         spec.pattern.c_str(), server.c_str(), r->client.c_str());
+        built.push_back(r);
+    }
+    std::lock_guard<std::mutex> lock(routesMutex);
+    for (auto& r : built) srv->routes.push_back(r);
+    srv->explicitRoutes = true;
+    return true;
+}
+
+void gate_add_pv_cmd(const char* server, const char* pattern, const char* client,
+                     const char* as_group, int asl, const char* target) {
+    GateRouteSpec spec;
+    spec.pattern = pattern ? pattern : "";
+    spec.client = client ? client : "";
+    spec.asg = (as_group && as_group[0]) ? as_group : "DEFAULT";
+    spec.asl = asl;
+    spec.target = target ? target : "";
+    std::string err;
+    if (spec.pattern.empty()) err = "empty pattern";
+    if (!err.empty() || !gate_add_routes(server ? server : "", {spec}, err)) {
+        errlogPrintf("gateAddPV: %s\n", err.c_str());
+        return;
+    }
+    errlogPrintf("gateAddPV: server '%s': route '%s' added\n", server, spec.pattern.c_str());
+}
+
+void gate_add_deny_cmd(const char* server, const char* pattern, const char* hosts) {
+    GateRouteSpec spec;
+    spec.deny = true;
+    spec.pattern = pattern ? pattern : "";
+    spec.hosts = split_list(hosts);
+    std::string err;
+    if (spec.pattern.empty()) err = "empty pattern";
+    if (!err.empty() || !gate_add_routes(server ? server : "", {spec}, err)) {
+        errlogPrintf("gateAddDeny: %s\n", err.c_str());
+        return;
+    }
+    errlogPrintf("gateAddDeny: server '%s': deny route '%s' added\n", server, spec.pattern.c_str());
+}
+
+void gate_load_pvlist_cmd(const char* server, const char* filename) {
+    std::string text, err;
+    if (!gate_read_file(filename ? filename : "", text)) {
+        errlogPrintf("gateLoadPVList: can't read '%s'\n", filename ? filename : "");
+        return;
+    }
+    std::vector<GateRouteSpec> specs;
+    std::vector<std::string> errors;
+    if (!gate_parse_pvlist(text, filename, specs, errors)) {
+        for (const auto& e : errors) errlogPrintf("gateLoadPVList: %s\n", e.c_str());
+        errlogPrintf("gateLoadPVList: '%s' not loaded\n", filename);
+        return;
+    }
+    if (text.empty()) {
+        // p4p treats an empty pvlist like none at all: the server's default stays.
+        errlogPrintf("gateLoadPVList: '%s' is empty, nothing loaded\n", filename);
+        return;
+    }
+    if (!gate_add_routes(server ? server : "", specs, err)) {
+        errlogPrintf("gateLoadPVList: %s; '%s' not loaded\n", err.c_str(), filename);
+        return;
+    }
+    errlogPrintf("gateLoadPVList: server '%s': %zu routes loaded from '%s'\n",
+                 server, specs.size(), filename);
+}
+
+void gate_clear_routes_cmd(const char* server) {
+    GateServer* srv = find_server(server ? server : "");
+    if (!srv) {
+        errlogPrintf("gateClearRoutes: unknown server '%s'\n", server ? server : "");
+        return;
+    }
+    std::lock_guard<std::mutex> lock(routesMutex);
+    srv->routes.clear();
+    srv->explicitRoutes = true;
+    errlogPrintf("gateClearRoutes: server '%s' has no routes, every name is denied\n", server);
+}
+
+static void report_server(const GateServer& srv) {
+    printf("server '%s': interface %s, clients %s, serverport %d\n", srv.name.c_str(),
+           join(srv.interfaces).c_str(), srv.clients.empty() ? "(none)" : join(srv.clients).c_str(),
+           (int)effective_port(srv));
+    std::lock_guard<std::mutex> lock(routesMutex);
+    if (!srv.explicitRoutes) {
+        printf("  (no routes configured: .* ALLOW DEFAULT 0)\n");
+        return;
+    }
+    if (srv.routes.empty()) printf("  (no routes: everything denied)\n");
+    for (size_t i = 0; i < srv.routes.size(); ++i) {
+        std::string line;
+        describe_route(*srv.routes[i], line);
+        printf("  %3zu: %s\n", i + 1, line.c_str());
+    }
+}
+
+void gate_route_report_cmd(const char* server) {
+    std::vector<const GateServer*> list;
+    {
+        std::lock_guard<std::mutex> lock(serversMutex);
+        for (const auto& kv : servers)
+            if (!server || !server[0] || kv.first == server) list.push_back(kv.second.get());
+    }
+    if (list.empty()) {
+        printf(server && server[0] ? "no server '%s'\n" : "no servers\n", server);
+        return;
+    }
+    // Servers are never destroyed, so the pointers stay valid without serversMutex.
+    for (const auto* srv : list) report_server(*srv);
+}
+
+// gateStart: configures rsrv from all servers -- their interfaces, each as "address:port" with
+// the server's port, become EPICS_CAS_INTF_ADDR_LIST (an interface on a port other than rsrv's
+// default gets that port for its TCP and UDP sockets, search replies and beacons: a GATEWAY
+// PATCH in the vendored rsrv); their beacon address lists, auto-beacon flags and ignore lists
+// are merged (rsrv has one of each) -- and fixes the interface-to-server table. GateMain.cpp
+// then starts rsrv. Returns 0 on success.
+int gate_start(void) {
+    if (g_started.load()) {
+        errlogPrintf("gateStart: already started\n");
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(serversMutex);
+    if (servers.empty()) {
+        errlogPrintf("gateStart: no servers defined (gateLoadConfig or gateCreateServer first)\n");
+        return -1;
+    }
+    std::vector<std::string> ifaces, beacons, ignores;
+    bool autoBeacon = false;
+    unsigned short defaultPort = default_server_port();
+    for (const auto& kv : servers) {
+        GateServer* srv = kv.second.get();
+        unsigned short port = effective_port(*srv);
+        for (unsigned int a : srv->ifaceAddrs) {
+            struct sockaddr_in sa;
+            char buf[64];
+            memset(&sa, 0, sizeof(sa));
+            sa.sin_family = AF_INET;
+            sa.sin_addr.s_addr = a;
+            sa.sin_port = htons(port);
+            ipAddrToDottedIP(&sa, buf, sizeof(buf)); // "a.b.c.d:port"
+            ifaces.push_back(buf);
+            g_ifaceServers[IfaceKey(a, port == defaultPort ? 0 : port)] = srv;
+        }
+        if (!srv->beaconAddrList.empty()) beacons.push_back(srv->beaconAddrList);
+        ignores.insert(ignores.end(), srv->ignoreAddrs.begin(), srv->ignoreAddrs.end());
+        autoBeacon = autoBeacon || srv->autoBeacon;
+    }
+    epicsEnvSet("EPICS_CAS_INTF_ADDR_LIST", join(ifaces).c_str());
+    epicsEnvSet("EPICS_CAS_BEACON_ADDR_LIST", join(beacons).c_str());
+    epicsEnvSet("EPICS_CAS_AUTO_BEACON_ADDR_LIST", autoBeacon ? "YES" : "NO");
+    epicsEnvSet("EPICS_CAS_IGNORE_ADDR_LIST", join(ignores).c_str());
+    g_started.store(true, std::memory_order_release);
+    errlogPrintf("gateStart: starting the CA server on %s\n", join(ifaces).c_str());
+    return 0;
+}
+
+// Registers the statistics PVs (gateInitStats, or a server's "statusprefix") as "<prefix><name>",
+// visible on server `server` -- the prefix is used verbatim, as p4p's "statusprefix" (so it
+// normally ends in a separator, e.g. "GW:STS:"). Several servers may use the same prefix and
+// then share the entries; their values are always gateway-wide. See the
 // GateStatEntry/RateCounters comments above. Comparable to the old PCAS-based Gateway's
 // STAT_PVS (vctotal/pvtotal/connected/active/inactive) and RATE_STATS (clientEventRate/
 // clientPostRate, here as an upstream/downstream x update/volume 2x2); CAS_DIAGNOSTICS
@@ -1621,15 +2291,23 @@ void gate_create_client_cmd(const char* name, const char* addr_list, int auto_ad
 // flags -- iocsh commands already cover that role here) and HEARTBEAT_PV (dead code even in
 // the old implementation -- never actually updated) have no sensible equivalent in this
 // architecture and are skipped.
-void gate_init_stats_cmd(const char* prefix, const char* as_group) {
-    if (!prefix || !prefix[0]) {
-        errlogPrintf("gate_init_stats_cmd: empty prefix, ignoring\n");
-        return;
-    }
-    std::string ag = (as_group && as_group[0]) ? as_group : "DEFAULT";
+extern "C++" bool gate_init_stats(const std::string& server, const std::string& prefix,
+                     const std::string& as_group, std::string& err) {
+    GateServer* srv = find_server(server);
+    if (!srv) { err = "unknown server '" + server + "'"; return false; }
+    if (prefix.empty()) { err = "empty statistics prefix"; return false; }
+    std::string ag = as_group.empty() ? "DEFAULT" : as_group;
     auto add = [&](const char* suffix, std::function<double()> getter,
                     bool isDouble = false, const char* units = "", short precision = 0) {
-        std::string full = std::string(prefix) + ":" + suffix;
+        std::string full = prefix + suffix;
+        {
+            std::lock_guard<std::mutex> lock(statEntriesMutex);
+            auto it = statEntries.find(full);
+            if (it != statEntries.end()) {
+                it->second->servers.insert(srv);
+                return;
+            }
+        }
         // Not std::make_unique: that is C++14, and CI builds this with -std=c++11.
         std::unique_ptr<GateStatEntry> entry(new GateStatEntry());
         entry->name = full;
@@ -1637,9 +2315,10 @@ void gate_init_stats_cmd(const char* prefix, const char* as_group) {
         entry->isDouble = isDouble;
         entry->units = units;
         entry->precision = precision;
+        entry->servers.insert(srv);
         long as_status = asAddMember(&entry->asMember, ag.c_str());
         if (as_status && as_status != S_asLib_asNotActive)
-            errlogPrintf("gate_init_stats_cmd: asAddMember('%s', as_group='%s') failed (status=%ld)\n",
+            errlogPrintf("gateInitStats: asAddMember('%s', as_group='%s') failed (status=%ld)\n",
                          full.c_str(), ag.c_str(), as_status);
         GateStatEntry* raw = entry.get();
         {
@@ -1697,236 +2376,36 @@ void gate_init_stats_cmd(const char* prefix, const char* as_group) {
         epicsTimerQueueActive& queue = epicsTimerQueueActive::allocate(true);
         g_rateStatsTimer = new RateStatsTimer(queue);
     });
-    errlogPrintf("gate_init_stats_cmd: statistics PVs created under prefix '%s:' (as_group='%s')\n",
-                 prefix, ag.c_str());
+    errlogPrintf("gateInitStats: statistics PVs '%s*' on server '%s' (as_group='%s')\n",
+                 prefix.c_str(), server.c_str(), ag.c_str());
+    return true;
 }
 
-void gate_add_pv_cmd(const char* pattern, const char* client_name, const char* as_group, const char* target) {
-    int error;
-    PCRE2_SIZE erroroffset;
-    pcre2_code* re = pcre2_compile((PCRE2_SPTR)pattern, PCRE2_ZERO_TERMINATED, 0, &error, &erroroffset, NULL);
-    if (re) {
-        Route route;
-        route.re = re;
-        route.client_name = client_name ? client_name : "";
-        route.as_group = as_group ? as_group : "";
-        route.target = target ? target : "";
-        {
-            std::lock_guard<std::mutex> clock(channelsMutex);
-            if (!clients.count(route.client_name))
-                errlogPrintf("gate_add_pv_cmd: warning: client '%s' does not exist (yet); "
-                             "pattern '%s' won't match anything until it's created\n",
-                             route.client_name.c_str(), pattern);
-        }
-        std::lock_guard<std::mutex> lock(routesMutex);
-        routes.push_back(route);
-        errlogPrintf("gate_add_pv_cmd: route added: pattern='%s' client='%s' as_group='%s' target='%s'\n",
-                     pattern, client_name, as_group ? as_group : "", target ? target : "");
-    } else {
-        errlogPrintf("gate_add_pv_cmd: failed to compile pattern '%s' (pcre2 error %d)\n", pattern, error);
-    }
+void gate_init_stats_cmd(const char* server, const char* prefix, const char* as_group) {
+    std::string err;
+    if (!gate_init_stats(server ? server : "", prefix ? prefix : "", as_group ? as_group : "", err))
+        errlogPrintf("gateInitStats: %s\n", err.c_str());
 }
-
-// Splits a comma-separated host list (whitespace around each token trimmed); empty tokens
-// dropped. `hosts_csv` empty/NULL yields an empty vector (blanket deny).
-static std::vector<std::string> split_csv_trimmed(const char* hosts_csv) {
-    std::vector<std::string> out;
-    if (!hosts_csv) return out;
-    std::istringstream iss(hosts_csv);
-    std::string token;
-    while (std::getline(iss, token, ',')) {
-        size_t b = token.find_first_not_of(" \t");
-        size_t e = token.find_last_not_of(" \t");
-        if (b == std::string::npos) continue;
-        out.push_back(token.substr(b, e - b + 1));
-    }
-    return out;
-}
-
-void gate_add_deny_cmd(const char* pattern, const char* hosts_csv) {
-    int error;
-    PCRE2_SIZE erroroffset;
-    pcre2_code* re = pcre2_compile((PCRE2_SPTR)pattern, PCRE2_ZERO_TERMINATED, 0, &error, &erroroffset, NULL);
-    if (re) {
-        Route route;
-        route.re = re;
-        route.deny = true;
-        route.deny_hosts = split_csv_trimmed(hosts_csv);
-        std::lock_guard<std::mutex> lock(routesMutex);
-        routes.push_back(route);
-        errlogPrintf("gate_add_deny_cmd: deny route added: pattern='%s' hosts='%s'\n",
-                     pattern, hosts_csv ? hosts_csv : "(blanket)");
-    } else {
-        errlogPrintf("gate_add_deny_cmd: failed to compile pattern '%s' (pcre2 error %d)\n", pattern, error);
-    }
-}
-
-namespace {
-
-struct ConfigParseCtx {
-    enum Ctx { CTX_ROOT_OBJ, CTX_CLIENTS_ARRAY, CTX_CLIENT_OBJ, CTX_PVS_ARRAY, CTX_PV_OBJ, CTX_HOSTS_ARRAY, CTX_OTHER };
-    std::vector<Ctx> stack;
-    std::string key;
-
-    std::string name, addr_list;
-    bool auto_addr;
-    int port;
-    bool has_name;
-
-    std::string pattern, client_name, as_group, target;
-    bool has_pattern, has_client;
-    // A pv entry with "action":"deny" carries an optional "hosts":[...] list instead of
-    // client/as_group/target -- see gate_add_deny_cmd().
-    bool is_deny;
-    std::vector<std::string> hosts;
-
-    Ctx top() const { return stack.back(); }
-};
-
-int cb_start_map(void* vctx) {
-    ConfigParseCtx* ctx = (ConfigParseCtx*)vctx;
-    if (ctx->stack.empty()) {
-        ctx->stack.push_back(ConfigParseCtx::CTX_ROOT_OBJ);
-    } else if (ctx->top() == ConfigParseCtx::CTX_CLIENTS_ARRAY) {
-        ctx->stack.push_back(ConfigParseCtx::CTX_CLIENT_OBJ);
-        ctx->name.clear(); ctx->addr_list.clear();
-        ctx->auto_addr = true; ctx->port = 5064; ctx->has_name = false;
-    } else if (ctx->top() == ConfigParseCtx::CTX_PVS_ARRAY) {
-        ctx->stack.push_back(ConfigParseCtx::CTX_PV_OBJ);
-        ctx->pattern.clear(); ctx->client_name.clear(); ctx->as_group = "DEFAULT"; ctx->target.clear();
-        ctx->has_pattern = false; ctx->has_client = false;
-        ctx->is_deny = false; ctx->hosts.clear();
-    } else {
-        ctx->stack.push_back(ConfigParseCtx::CTX_OTHER);
-    }
-    return 1;
-}
-
-int cb_end_map(void* vctx) {
-    ConfigParseCtx* ctx = (ConfigParseCtx*)vctx;
-    ConfigParseCtx::Ctx t = ctx->top();
-    ctx->stack.pop_back();
-    if (t == ConfigParseCtx::CTX_CLIENT_OBJ && ctx->has_name) {
-        gate_create_client_cmd(ctx->name.c_str(), ctx->addr_list.c_str(), ctx->auto_addr ? 1 : 0, ctx->port);
-    } else if (t == ConfigParseCtx::CTX_PV_OBJ && ctx->has_pattern && ctx->is_deny) {
-        std::string hosts_csv;
-        for (size_t i = 0; i < ctx->hosts.size(); ++i) {
-            if (i) hosts_csv += ",";
-            hosts_csv += ctx->hosts[i];
-        }
-        gate_add_deny_cmd(ctx->pattern.c_str(), hosts_csv.c_str());
-    } else if (t == ConfigParseCtx::CTX_PV_OBJ && ctx->has_pattern && ctx->has_client) {
-        gate_add_pv_cmd(ctx->pattern.c_str(), ctx->client_name.c_str(), ctx->as_group.c_str(), ctx->target.c_str());
-    }
-    return 1;
-}
-
-int cb_start_array(void* vctx) {
-    ConfigParseCtx* ctx = (ConfigParseCtx*)vctx;
-    if (ctx->top() == ConfigParseCtx::CTX_ROOT_OBJ && ctx->key == "clients") {
-        ctx->stack.push_back(ConfigParseCtx::CTX_CLIENTS_ARRAY);
-    } else if (ctx->top() == ConfigParseCtx::CTX_ROOT_OBJ && ctx->key == "pvs") {
-        ctx->stack.push_back(ConfigParseCtx::CTX_PVS_ARRAY);
-    } else if (ctx->top() == ConfigParseCtx::CTX_PV_OBJ && ctx->key == "hosts") {
-        ctx->stack.push_back(ConfigParseCtx::CTX_HOSTS_ARRAY);
-    } else {
-        ctx->stack.push_back(ConfigParseCtx::CTX_OTHER);
-    }
-    return 1;
-}
-
-int cb_end_array(void* vctx) {
-    ConfigParseCtx* ctx = (ConfigParseCtx*)vctx;
-    ctx->stack.pop_back();
-    return 1;
-}
-
-int cb_map_key(void* vctx, const unsigned char* key, gate_yajl_len_t len) {
-    ConfigParseCtx* ctx = (ConfigParseCtx*)vctx;
-    ctx->key.assign((const char*)key, len);
-    return 1;
-}
-
-int cb_string(void* vctx, const unsigned char* val, gate_yajl_len_t len) {
-    ConfigParseCtx* ctx = (ConfigParseCtx*)vctx;
-    std::string s((const char*)val, len);
-    if (ctx->top() == ConfigParseCtx::CTX_CLIENT_OBJ) {
-        if (ctx->key == "name") { ctx->name = s; ctx->has_name = true; }
-        else if (ctx->key == "addr_list") ctx->addr_list = s;
-    } else if (ctx->top() == ConfigParseCtx::CTX_PV_OBJ) {
-        if (ctx->key == "pattern") { ctx->pattern = s; ctx->has_pattern = true; }
-        else if (ctx->key == "client") { ctx->client_name = s; ctx->has_client = true; }
-        else if (ctx->key == "as_group") ctx->as_group = s;
-        else if (ctx->key == "target") ctx->target = s;
-        else if (ctx->key == "action") ctx->is_deny = (s == "deny");
-    } else if (ctx->top() == ConfigParseCtx::CTX_HOSTS_ARRAY) {
-        ctx->hosts.push_back(s);
-    }
-    return 1;
-}
-
-int cb_boolean(void* vctx, int boolVal) {
-    ConfigParseCtx* ctx = (ConfigParseCtx*)vctx;
-    if (ctx->top() == ConfigParseCtx::CTX_CLIENT_OBJ && ctx->key == "auto_addr") ctx->auto_addr = boolVal != 0;
-    return 1;
-}
-
-int cb_integer(void* vctx, gate_yajl_int_t integerVal) {
-    ConfigParseCtx* ctx = (ConfigParseCtx*)vctx;
-    if (ctx->top() == ConfigParseCtx::CTX_CLIENT_OBJ && ctx->key == "port") ctx->port = (int)integerVal;
-    return 1;
-}
-
-const yajl_callbacks configCallbacks = {
-    NULL,           /* yajl_null */
-    cb_boolean,
-    cb_integer,
-    NULL,           /* yajl_double */
-    NULL,           /* yajl_number */
-    cb_string,
-    cb_start_map,
-    cb_map_key,
-    cb_end_map,
-    cb_start_array,
-    cb_end_array
-};
-
-} // namespace
 
 // Loads an EPICS access security (ACF) file via the real libCom asLib, flipping on
 // asActive -- until this is called, asCheckGet/asCheckPut/asAddClient/asAddMember (all
-// vendored, unmodified rsrv/asLib code, already wired to GateChannel::asMember via
+// vendored, unmodified rsrv/asLib code, already wired to GateView::asMember via
 // asDbGetMemberPvt() in gateShim.c) short-circuit to "allow everything" (see CLAUDE.md).
-void gate_load_access(const char* filename) {
-    long status = asInitFile(filename, "");
+// asLib is process-wide, so there is one ACF for all servers.
+extern "C++" bool gate_load_access_file(const std::string& filename, std::string& err) {
+    long status = asInitFile(filename.c_str(), "");
     if (status) {
-        errlogPrintf("gate_load_access: asInitFile('%s') failed (status=%ld)\n", filename, status);
-    } else {
-        errlogPrintf("gate_load_access: '%s' loaded successfully\n", filename);
+        err = "asInitFile('" + filename + "') failed (status=" + std::to_string(status) + ")";
+        return false;
     }
+    errlogPrintf("gateway: access security file '%s' loaded\n", filename.c_str());
+    return true;
 }
 
-void gate_load_config(const char* filename) {
-    std::ifstream ifs(filename);
-    if (!ifs.is_open()) {
-        errlogPrintf("gate_load_config: could not open '%s'\n", filename);
-        return;
-    }
-    std::string content((std::istreambuf_iterator<char>(ifs)), (std::istreambuf_iterator<char>()));
-
-    ConfigParseCtx ctx;
-    yajl_handle hand = gate_yajl_alloc(&configCallbacks, &ctx);
-    yajl_status status = yajl_parse(hand, (const unsigned char*)content.data(), content.size());
-    if (status == yajl_status_ok)
-        status = gate_yajl_complete_parse(hand);
-    if (status == yajl_status_ok) {
-        errlogPrintf("gate_load_config: '%s' loaded successfully\n", filename);
-    } else {
-        unsigned char* err = yajl_get_error(hand, 1, (const unsigned char*)content.data(), content.size());
-        errlogPrintf("gate_load_config: failed to parse '%s': %s\n", filename, err ? (const char*)err : "unknown error");
-        if (err) yajl_free_error(hand, err);
-    }
-    yajl_free(hand);
+void gate_load_access(const char* filename) {
+    std::string err;
+    if (!gate_load_access_file(filename ? filename : "", err))
+        errlogPrintf("gateLoadAccess: %s\n", err.c_str());
 }
 
 #ifdef WITH_CAPUTLOG

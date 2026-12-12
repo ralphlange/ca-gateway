@@ -8,26 +8,11 @@ record(ao, "testpv") {
     field(VAL, "42.0")
 }
 IOCEOF
-softIoc -d ioc.cmd > ioc.log 2>&1 &
+softIoc -S -d ioc.cmd > ioc.log 2>&1 &
 IOC_PID=$!
 
-# 2. Start Gateway
-cat > gate.json <<JSONEOF
-{
-    "clients": [
-        { "name": "default", "addr_list": "127.0.0.1", "auto_addr": 0, "port": 5064 }
-    ],
-    "pvs": [
-        { "pattern": "testpv", "client": "default", "as_group": "DEFAULT" }
-    ]
-}
-JSONEOF
-
-export EPICS_CA_SERVER_PORT=5065
-export EPICS_CAS_INTF_ADDR_LIST=127.0.0.1
-./bin/linux-x86_64/gateway > gate.log 2>&1 <<GATEEOF &
-gateLoadConfig gate.json
-GATEEOF
+# 2. Start Gateway (see gate.json; the gateway exits when its stdin closes, so keep it open)
+(printf 'gateLoadConfig gate.json\ngateStart\n'; sleep 10) | ./bin/linux-x86_64/gateway > gate.log 2>&1 &
 GATE_PID=$!
 
 sleep 3

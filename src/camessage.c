@@ -2222,7 +2222,7 @@ static int search_reply_udp ( caHdrLargeArray *mp, void *pPayload, struct client
     if (CA_V44(mp->m_count)) {
         sid = ~0U;
         count = 0;
-        type = ca_server_port;
+        type = RSRV_CLIENT_PORT(client); /* GATEWAY PATCH */
     }
     else {
         /* shouldn't actually get here due to VSUPPORTED test */
@@ -2303,7 +2303,7 @@ static int search_reply_tcp (
 
     SEND_LOCK ( client );
     status = cas_copy_in_header ( client, CA_PROTO_SEARCH,
-        0, ca_server_port, 0, ~0U, mp->m_available, 0 );
+        0, RSRV_CLIENT_PORT(client), 0, ~0U, mp->m_available, 0 ); /* GATEWAY PATCH */
     if ( status != ECA_NORMAL ) {
         SEND_UNLOCK ( client );
         return RSRV_ERROR;
