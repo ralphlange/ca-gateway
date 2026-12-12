@@ -5,14 +5,16 @@
 extern "C" {
 #endif
 void gate_init(void);
+// Orderly teardown (background threads, upstream CA contexts) before static destructors run.
+void gate_shutdown(void);
 void* gate_create_channel(const char* name);
 int gate_channel_exists(const char* name);
 void gate_wait_channel_ready(void* handle);
 int gate_native_ca_type(void* handle);
 long gate_native_count(void* handle);
 void gate_delete_channel(void* channel);
-// pfl mirrors real EPICS Base's db_field_log: NULL for a plain get (uses the eager default
-// mask's cached data); for a monitor-triggered call (via gate_event_callback below), the
+// pfl mirrors real EPICS Base's db_field_log: NULL for a plain get (uses the data
+// subscription's cached data); for a monitor-triggered call (via gate_event_callback below), the
 // GateData* snapshot of the specific event being delivered -- see GateLogic.cpp for why this
 // matters (a non-default-mask event, e.g. a bare DBE_ALARM severity transition, never touches
 // the default mask's own cache at all).
@@ -38,6 +40,8 @@ typedef void (gate_event_callback)(void* user_arg, void* channel, int eventsRema
 void* gate_add_event(void* channel, gate_event_callback* cb, void* user_arg, void* real_dbchan,
                       unsigned int select, void* queue);
 void gate_cancel_event(void* event_id);
+// How long an unused upstream subscription is kept before being cancelled (gateSetUnsubscribeDelay).
+void gate_set_unsubscribe_delay_cmd(double seconds);
 // --- Per-downstream-client delivery queue, one per rsrv client event context (client->evuser).
 // Decouples upstream CA callbacks from blocking writes to one client's socket, so a client that
 // stops draining can't stall its whole upstream circuit -- see GateLogic.cpp's GateClientQueue.
@@ -70,7 +74,8 @@ void gate_init_stats_cmd(const char* prefix, const char* as_group);
 // Marks `handle` (a real, upstream-backed channel, never a statistics PV) as claimed by one
 // more/one fewer downstream dbChannel -- called by gateShim.c's dbChannel_create/
 // dbChannelDelete, which pair 1:1 per downstream client channel. Drives the "vctotal"/
-// "active"/"inactive" statistics PVs.
+// "active"/"inactive" statistics PVs, and whether the channel's data subscription exists
+// (so claim before gate_wait_channel_ready(), which waits for that subscription's data).
 void gate_channel_claim(void* handle);
 // Recovers the gate_create_channel_for_client()-returned handle from a real struct dbChannel*
 // (asTrapWriteMessage::serverSpecific, see GateLogic.cpp's caPutLog trap-write listener);

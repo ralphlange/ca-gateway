@@ -22,6 +22,7 @@
 #include <cstring>
 #include <cstdio>
 #include <epicsTimer.h>
+#include <epicsEvent.h>
 #include <epicsStdio.h>
 // caPutLog support (gateLoadPutLogText/gateLoadPutLogJson) is only compiled in when CAPUTLOG
 // is set in RELEASE.local -- see src/Makefile, which turns that into -DWITH_CAPUTLOG. Without
@@ -47,14 +48,26 @@ struct GateData {
     epicsTimeStamp stamp = {0, 0};
 };
 
-// The Gateway's own eager upstream subscription (created on connect, independent of any
-// downstream client's requested mask): includes DBE_PROPERTY so gchan->meta gets refreshed
-// on any upstream limit/precision/units/enum-string change, regardless of whether any
-// downstream client happens to subscribe with DBE_PROPERTY itself. gate_get_count() always
-// serves gchan->meta (a single per-channel cache) no matter which masksub's event triggered
-// delivery, so this is what keeps CTRL/GR-formatted responses accurate for e.g. a plain
-// DBE_VALUE-only downstream monitor after a .HIHI change upstream.
-static const unsigned int GATE_DEFAULT_MASK = DBE_VALUE | DBE_PROPERTY;
+// The Gateway's own data subscription, held while at least one downstream client claims the
+// channel (independent of any downstream client's requested mask): the cache plain gets are
+// served from. DBE_VALUE|DBE_ALARM is what camonitor, pyepics and CS-Studio/Phoebus subscribe
+// with by default, so the common downstream monitor shares this upstream subscription instead
+// of opening a second one with the same payload -- which for a waveform/image PV would mean
+// every frame crossing the upstream network, and being copied and cached, twice.
+//
+// Upstream limit/precision/units/enum-string changes are tracked by a separate DBE_PROPERTY
+// "property watcher" subscription (GateChannel::propEvid) of type DBR_CTRL_<native> and count
+// 1: it delivers exactly the metadata (gchan->meta, served by gate_get_count() no matter which
+// masksub's event triggered delivery) without ever carrying the array itself. That is what
+// keeps CTRL/GR-formatted responses accurate for e.g. a plain DBE_VALUE-only downstream
+// monitor after a .HIHI change upstream.
+static const unsigned int GATE_DATA_MASK = DBE_VALUE | DBE_ALARM;
+
+// How long an upstream subscription is kept after it stops being used (its last downstream
+// subscriber left; for the data subscription and property watcher: the last downstream client
+// released the channel) before it is cancelled. Set with gateSetUnsubscribeDelay; checked by
+// the idle-subscription sweep thread (see sweep_idle_subscriptions()) once per second.
+static std::atomic<double> g_unsubscribeDelay{30.0};
 
 // Appends ":port" to each whitespace-separated address that doesn't already specify one.
 // EPICS_CA_SERVER_PORT is process-wide and also governs the Gateway's own CAS listening
@@ -134,8 +147,10 @@ private:
 class GateClient {
 public:
     GateClient(const std::string& name, const std::string& addr_list, bool auto_addr, int port) : name(name), ctx(NULL) {
-        std::unique_ptr<EnvGuard> addrEnv, portEnv;
-        if (!addr_list.empty()) addrEnv.reset(new EnvGuard("EPICS_CA_ADDR_LIST", with_port(addr_list, port)));
+        // Always set, even when empty: otherwise the process's own EPICS_CA_ADDR_LIST would leak
+        // into a client configured with no address list.
+        EnvGuard addrEnv("EPICS_CA_ADDR_LIST", with_port(addr_list, port));
+        std::unique_ptr<EnvGuard> portEnv;
         EnvGuard autoEnv("EPICS_CA_AUTO_ADDR_LIST", auto_addr ? "YES" : "NO");
         if (port > 0) portEnv.reset(new EnvGuard("EPICS_CA_SERVER_PORT", std::to_string(port)));
 
@@ -182,11 +197,20 @@ struct GateChannel {
     // stays valid for the channel's whole lifetime.
     ca_client_context* caCtx;
 
-    struct MaskSub {
-        evid caEvid;
+    // Created with make_shared (get_or_create_mask_sub_locked()); shared_from_this() lets a
+    // deferred property-change delivery (MetaRefreshCtx) keep its MaskSub alive even if the
+    // idle sweep removes it from maskSubs meanwhile.
+    struct MaskSub : std::enable_shared_from_this<MaskSub> {
+        evid caEvid = NULL; // NULL until the upstream subscription exists (channel connected)
         unsigned int mask = 0;
         struct GateChannel* gchan = nullptr;
         std::shared_ptr<GateData> lastData;
+        // Idle-sweep bookkeeping (sweep_idle_subscriptions(), guarded by gchan->maskMutex).
+        bool idle = false;
+        std::chrono::steady_clock::time_point idleSince;
+        // Set (under gchan->readyMutex) when the sweep cancels this data subscription, so a
+        // callback still in flight for it can't mark the channel ready for its successor.
+        bool released = false;
         struct UserSub {
             void (*cb)(void*, void*, int, void*);
             void* user_arg;
@@ -211,6 +235,11 @@ struct GateChannel {
         std::mutex mtx;
     };
     std::map<unsigned int, std::shared_ptr<MaskSub>> maskSubs;
+    // The DBE_PROPERTY property watcher (see GATE_DATA_MASK's comment); exists exactly as long
+    // as the GATE_DATA_MASK entry in maskSubs has an upstream subscription.
+    evid propEvid = NULL;
+    // Guards maskSubs and propEvid. Never call ca_clear_subscription() while holding it: that
+    // waits for this context's callbacks to finish, and ca_conn_cb() takes this mutex.
     std::mutex maskMutex;
 
     GateStaticMeta meta;
@@ -220,12 +249,15 @@ struct GateChannel {
     // currently open -- incremented/decremented 1:1 with dbChannel_create/dbChannelDelete
     // (see gate_channel_claim()/gate_delete_channel()). Drives the "active" (>0) vs
     // "inactive" (==0, still upstream-connected) statistics PVs, mirroring the old PCAS-based
-    // Gateway's per-PV client-reference counting.
+    // Gateway's per-PV client-reference counting. While >0, the data subscription and property
+    // watcher exist (whenever connected); once 0 for g_unsubscribeDelay, the sweep cancels them.
     std::atomic<int> downstreamRefs{0};
 
-    // Signaled once the eager default (DBE_VALUE) subscription delivers its first event, so
-    // gate_create_channel() can wait briefly for real data instead of handing back a channel
+    // Signaled once the current data (GATE_DATA_MASK) subscription delivers its first event,
+    // so a claiming client can wait briefly for real data instead of being handed a channel
     // that will fail every get/monitor request until the upstream connection happens to land.
+    // Reset when the sweep cancels the data subscription (its cached data goes with it).
+    // Also signaled on upstream connect, for gate_wait_channel_ready()'s unclaimed case.
     std::mutex readyMutex;
     std::condition_variable readyCv;
     bool ready = false;
@@ -381,6 +413,11 @@ private:
     epicsTime prev;
 };
 static RateStatsTimer* g_rateStatsTimer = nullptr;
+
+// Set by gate_shutdown(). Destroying the upstream CA contexts there fires a disconnect callback
+// for every connected channel; with this set, ca_conn_cb() and notify_stats_changed() ignore
+// them rather than updating statistics nobody will read.
+static std::atomic<bool> g_shuttingDown{false};
 static std::once_flag g_rateStatsTimerOnce;
 
 template <typename Pred>
@@ -407,6 +444,7 @@ static long sum_channels(F f) {
 // vendored, unmodified rsrv code we don't hook into -- vctotal is still always correct on a
 // fresh get, just not proactively pushed to monitors the instant it changes.
 static void notify_stats_changed() {
+    if (g_shuttingDown) return;
     std::vector<GateStatEntry*> changed;
     {
         std::lock_guard<std::mutex> lock(statEntriesMutex);
@@ -752,7 +790,7 @@ static void gate_trap_write_cb(asTrapWriteMessage* pmessage, int after) {
         std::shared_ptr<GateChannel::MaskSub> msub;
         {
             std::lock_guard<std::mutex> lock(gchan->maskMutex);
-            auto it = gchan->maskSubs.find(GATE_DEFAULT_MASK);
+            auto it = gchan->maskSubs.find(GATE_DATA_MASK);
             if (it != gchan->maskSubs.end()) msub = it->second;
         }
         std::shared_ptr<GateData> data;
@@ -817,7 +855,7 @@ static std::vector<Route> routes;
 static std::mutex routesMutex;
 
 // Metadata refresh is always async (ca_array_get_callback, never a blocking ca_pend_io call):
-// this is triggered from CA callbacks (ca_conn_cb/ca_event_cb) that themselves run on libca's
+// this is triggered from a CA callback (ca_event_cb) that itself runs on libca's
 // single callback-dispatch thread even in preemptive-callback mode -- blocking that thread on
 // a wait that itself depends on that same thread processing more I/O just times out (tried
 // this, it silently left gchan->meta stale/zeroed rather than working). So a DBE_PROPERTY
@@ -826,7 +864,9 @@ static std::mutex routesMutex;
 // delivers it once the refresh actually lands.
 struct MetaRefreshCtx {
     GateChannel* gchan;
-    GateChannel::MaskSub* msub;   // whose subscribers to notify once refreshed; null = no pending notify (e.g. initial connect-time refresh)
+    // Whose subscribers to notify once refreshed. Owning: the idle sweep may remove this
+    // MaskSub from maskSubs (and cancel its subscription) while the refresh is outstanding.
+    std::shared_ptr<GateChannel::MaskSub> msub;
     std::shared_ptr<GateData> data;
 };
 
@@ -853,13 +893,28 @@ static void ca_meta_cb(struct event_handler_args args) {
     }
 }
 
-static void refresh_static_meta(GateChannel* gchan, chid ch, GateChannel::MaskSub* pending_msub, std::shared_ptr<GateData> pending_data) {
+static void refresh_static_meta(GateChannel* gchan, chid ch, std::shared_ptr<GateChannel::MaskSub> pending_msub, std::shared_ptr<GateData> pending_data) {
     short native = ca_field_type(ch);
     short ctrl_type = (short)(native + 28); // DBR_CTRL_STRING(28) + native basic type (0..6)
-    auto* ctx = new MetaRefreshCtx{gchan, pending_msub, pending_data};
+    auto* ctx = new MetaRefreshCtx{gchan, std::move(pending_msub), std::move(pending_data)};
     CaContextGuard guard(gchan->caCtx);
-    ca_array_get_callback(ctrl_type, 1, ch, ca_meta_cb, ctx);
+    if (ca_array_get_callback(ctrl_type, 1, ch, ca_meta_cb, ctx) != ECA_NORMAL) {
+        delete ctx;
+        return;
+    }
     ca_flush_io();
+}
+
+// The property watcher's callback (see GATE_DATA_MASK's comment). Its DBR_CTRL_<native>
+// events -- the initial one when the subscription is created, then one per upstream property
+// change -- carry the channel's metadata themselves, so no separate get is needed.
+static void ca_prop_cb(struct event_handler_args args) {
+    GateChannel* gchan = (GateChannel*)args.usr;
+    if (args.status != ECA_NORMAL || !args.dbr) return;
+    g_upstreamRate.record(dbr_size_n(args.type, args.count));
+    int dbf = gate_dbr_to_dbf(args.type);
+    std::lock_guard<std::mutex> lock(gchan->metaMutex);
+    gate_format_extract_meta(dbf, args.dbr, &gchan->meta);
 }
 
 // Upstream subscriptions are always created with type (DBR_TIME_STRING + native field type),
@@ -893,22 +948,24 @@ static void ca_event_cb(struct event_handler_args args) {
                 // its `if (!eventsRemaining) cas_send_bs_msg(...)` actually flushes this event
                 // promptly), and newData itself as the 4th ("db_field_log") argument -- read_reply
                 // forwards it unchanged into dbChannel_get_count()/gate_get_count(), which must
-                // use THIS event's own data instead of whatever's cached for the *default* mask
-                // (GATE_DEFAULT_MASK): a DBE_ALARM/DBE_LOG-only event (e.g. a pure severity
-                // transition with no accompanying value change) never touches the default
-                // DBE_VALUE|DBE_PROPERTY subscription's own cache at all, so falling back to it
-                // silently re-delivers stale status/severity for every mask other than the
-                // default one. Handing it to the client's own queue (rather than calling
-                // read_reply() straight from this upstream thread) is what keeps one slow
-                // client from stalling this whole upstream circuit -- see GateClientQueue.
+                // use THIS event's own data instead of whatever's cached for the data
+                // subscription (GATE_DATA_MASK): an event on another mask (e.g. a DBE_LOG-only
+                // archive-deadband update) is generally not the data subscription's latest
+                // one, so falling back to that cache silently delivers a different value or
+                // status/severity than the event that triggered this delivery. Handing it to
+                // the client's own queue (rather than calling read_reply() straight from this
+                // upstream thread) is what keeps one slow client from stalling this whole
+                // upstream circuit -- see GateClientQueue.
                 gate_deliver(usub->queue, usub, usub->cb, usub->user_arg, usub->dbchan, newData);
             }
         }
     }
-    if (msub->mask == GATE_DEFAULT_MASK) {
+    if (msub->mask == GATE_DATA_MASK) {
         GateChannel* gchan = msub->gchan;
         std::lock_guard<std::mutex> lock(gchan->readyMutex);
-        if (!gchan->ready) {
+        // A late event of a data subscription the sweep already cancelled must not mark the
+        // channel ready: its successor (if any) has no cached data yet.
+        if (!gchan->ready && !msub->released) {
             gchan->ready = true;
             gchan->readyCv.notify_all();
         }
@@ -918,23 +975,16 @@ static void ca_event_cb(struct event_handler_args args) {
         // defer this event's delivery until the refreshed metadata actually lands (see
         // refresh_static_meta()'s comment) instead of notifying subscribers immediately with
         // what could still be the old cached values.
-        refresh_static_meta(msub->gchan, msub->gchan->caChid, msub, newData);
+        refresh_static_meta(msub->gchan, msub->gchan->caChid, msub->shared_from_this(), newData);
     }
 }
 
-// Returns the MaskSub for `select`, creating the upstream CA subscription (type
-// DBR_TIME_STRING + native) on first use. Used both for downstream-requested masks
-// (gate_add_event) and for the eager default subscription created on connect (ca_conn_cb),
-// so a plain get always has cached data even with no downstream monitor yet.
-static std::shared_ptr<GateChannel::MaskSub> get_or_create_mask_sub(GateChannel* gchan, chid ch, unsigned int select) {
-    std::lock_guard<std::mutex> lock(gchan->maskMutex);
-    auto it = gchan->maskSubs.find(select);
-    if (it != gchan->maskSubs.end()) return it->second;
-    auto msub = std::make_shared<GateChannel::MaskSub>();
-    msub->mask = select;
-    msub->gchan = gchan;
-    gchan->maskSubs[select] = msub;
-    short native = ca_field_type(ch);
+// Creates `msub`'s upstream CA subscription (type DBR_TIME_STRING + native) if it has none
+// yet and the channel is connected; if not connected, ca_conn_cb() does it on connect.
+// Caller holds gchan->maskMutex.
+static void subscribe_mask_sub_locked(GateChannel* gchan, GateChannel::MaskSub* msub) {
+    if (msub->caEvid || ca_state(gchan->caChid) != cs_conn) return;
+    short native = ca_field_type(gchan->caChid);
     short time_type = (short)(native + 14); // DBR_TIME_STRING(14) + native basic type (0..6)
     // Count 0 = autosize: the real upstream IOC then reports each event's actual
     // current element count (e.g. a waveform's NORD), not the fixed native max
@@ -943,16 +993,60 @@ static std::shared_ptr<GateChannel::MaskSub> get_or_create_mask_sub(GateChannel*
     // zeros), permanently masking the real, current count from everything
     // downstream that reads it.
     CaContextGuard guard(gchan->caCtx);
-    ca_create_subscription(time_type, 0, ch, select, ca_event_cb, msub.get(), &msub->caEvid);
+    if (ca_create_subscription(time_type, 0, gchan->caChid, msub->mask, ca_event_cb, msub, &msub->caEvid) != ECA_NORMAL)
+        msub->caEvid = NULL;
     ca_flush_io();
+}
+
+// Returns the MaskSub for `select`, creating it (and, if connected, its upstream
+// subscription) on first use. Used both for downstream-requested masks (gate_add_event) and
+// for the data subscription (ensure_subscriptions_locked()). Caller holds gchan->maskMutex.
+static std::shared_ptr<GateChannel::MaskSub> get_or_create_mask_sub_locked(GateChannel* gchan, unsigned int select) {
+    auto it = gchan->maskSubs.find(select);
+    if (it != gchan->maskSubs.end()) return it->second;
+    auto msub = std::make_shared<GateChannel::MaskSub>();
+    msub->mask = select;
+    msub->gchan = gchan;
+    gchan->maskSubs[select] = msub;
+    subscribe_mask_sub_locked(gchan, msub.get());
     return msub;
 }
 
+// Brings a channel's upstream subscriptions up to its current state: once connected, every
+// MaskSub gets its upstream subscription, and while the channel is claimed (downstreamRefs >
+// 0) the data subscription and property watcher exist, so a plain get has cached data even
+// with no downstream monitor. Called on claim and on (re)connect; the opposite direction is
+// sweep_idle_subscriptions()'s job. Caller holds gchan->maskMutex.
+static void ensure_subscriptions_locked(GateChannel* gchan) {
+    if (ca_state(gchan->caChid) != cs_conn) return;
+    if (gchan->downstreamRefs.load() > 0) {
+        get_or_create_mask_sub_locked(gchan, GATE_DATA_MASK);
+        if (!gchan->propEvid) {
+            short ctrl_type = (short)(ca_field_type(gchan->caChid) + 28); // DBR_CTRL_STRING(28) + native
+            CaContextGuard guard(gchan->caCtx);
+            if (ca_create_subscription(ctrl_type, 1, gchan->caChid, DBE_PROPERTY, ca_prop_cb, gchan, &gchan->propEvid) != ECA_NORMAL)
+                gchan->propEvid = NULL;
+            ca_flush_io();
+        }
+    }
+    for (auto& kv : gchan->maskSubs) subscribe_mask_sub_locked(gchan, kv.second.get());
+}
+
 static void ca_conn_cb(struct connection_handler_args args) {
+    if (g_shuttingDown) return;
     GateChannel* gchan = (GateChannel*)ca_puser(args.chid);
     if (args.op == CA_OP_CONN_UP) {
-        get_or_create_mask_sub(gchan, args.chid, GATE_DEFAULT_MASK);
-        refresh_static_meta(gchan, args.chid, nullptr, nullptr);
+        // libca re-establishes existing subscriptions by itself after a reconnect; this only
+        // creates those that couldn't be created while disconnected.
+        {
+            std::lock_guard<std::mutex> lock(gchan->maskMutex);
+            ensure_subscriptions_locked(gchan);
+        }
+        {
+            // For gate_wait_channel_ready()'s unclaimed case, which only waits for a connection.
+            std::lock_guard<std::mutex> lock(gchan->readyMutex);
+            gchan->readyCv.notify_all();
+        }
     }
     // A connection-state transition is itself an upstream-originated event (no value payload,
     // hence size 0 -- it doesn't contribute to the upstream volume rate, only the event rate).
@@ -961,10 +1055,126 @@ static void ca_conn_cb(struct connection_handler_args args) {
     notify_stats_changed();
 }
 
+// Cancels upstream subscriptions that have gone unused for g_unsubscribeDelay: a MaskSub with
+// no downstream subscribers left, and the data subscription plus property watcher of a channel
+// no downstream client claims any more. Without this, one client merely looking at a PV once
+// left the gateway receiving its updates for good -- for a waveform/image PV, the full frame
+// stream. The channel itself stays connected ("inactive" in the statistics PVs); claiming it
+// again recreates the subscriptions, and the claim waits for fresh data as for a new channel.
+//
+// "Unused" is sampled once per sweep, so a subscription only in use between two sweeps can be
+// cancelled up to one sweep interval early. ca_clear_subscription() is called with none of the
+// gateway's locks held: it waits for the context's callbacks in progress to finish, and
+// ca_conn_cb()/ca_event_cb() take maskMutex/msub->mtx/readyMutex. Holding the removed
+// MaskSubs' shared_ptrs until it has returned keeps a callback still running for one of them
+// from touching freed memory.
+static void sweep_idle_subscriptions() {
+    auto now = std::chrono::steady_clock::now();
+    auto delay = std::chrono::duration<double>(g_unsubscribeDelay.load());
+    std::vector<std::shared_ptr<GateChannel>> chans;
+    {
+        std::lock_guard<std::mutex> lock(channelsMutex);
+        chans.reserve(channels.size());
+        for (auto& kv : channels) chans.push_back(kv.second);
+    }
+    for (auto& gchan : chans) {
+        std::vector<std::shared_ptr<GateChannel::MaskSub>> dropped;
+        evid propEvid = NULL;
+        {
+            std::lock_guard<std::mutex> lock(gchan->maskMutex);
+            // Checked under maskMutex: gate_channel_claim() increments it before taking
+            // maskMutex to recreate the subscriptions, so a claim racing this sweep either
+            // keeps the data subscription here or recreates it right after.
+            bool claimed = gchan->downstreamRefs.load() > 0;
+            for (auto it = gchan->maskSubs.begin(); it != gchan->maskSubs.end(); ) {
+                auto msub = it->second;
+                bool idle;
+                {
+                    std::lock_guard<std::mutex> l(msub->mtx);
+                    idle = msub->userSubs.empty();
+                }
+                if (msub->mask == GATE_DATA_MASK) idle = idle && !claimed;
+                if (!idle) {
+                    msub->idle = false;
+                    ++it;
+                    continue;
+                }
+                if (!msub->idle) {
+                    msub->idle = true;
+                    msub->idleSince = now;
+                }
+                if (now - msub->idleSince < delay) {
+                    ++it;
+                    continue;
+                }
+                if (msub->mask == GATE_DATA_MASK) {
+                    propEvid = gchan->propEvid;
+                    gchan->propEvid = NULL;
+                    std::lock_guard<std::mutex> l(gchan->readyMutex);
+                    msub->released = true;
+                    gchan->ready = false;
+                }
+                dropped.push_back(msub);
+                it = gchan->maskSubs.erase(it);
+            }
+        }
+        if (dropped.empty() && !propEvid) continue;
+        CaContextGuard guard(gchan->caCtx);
+        for (auto& msub : dropped)
+            if (msub->caEvid) ca_clear_subscription(msub->caEvid);
+        if (propEvid) ca_clear_subscription(propEvid);
+        ca_flush_io();
+    }
+}
+
+// Signaled by gate_shutdown() to stop the sweep thread early; the thread signals the second
+// event once it has exited its loop.
+static epicsEventId g_sweepWake;
+static epicsEventId g_sweepDone;
+
+static void sweep_thread(void*) {
+    for (;;) {
+        epicsEventWaitWithTimeout(g_sweepWake, 1.0);
+        if (g_shuttingDown) break;
+        sweep_idle_subscriptions();
+    }
+    epicsEventSignal(g_sweepDone);
+}
+
 extern "C" {
-// Nothing to set up: every upstream CA client context belongs to a GateClient
-// (gate_create_client_cmd), and every libca call selects the right one -- see CaContextGuard.
+// Every upstream CA client context belongs to a GateClient (gate_create_client_cmd), and every
+// libca call selects the right one -- see CaContextGuard. Only the idle-subscription sweep
+// needs starting here.
 void gate_init(void) {
+    g_sweepWake = epicsEventMustCreate(epicsEventEmpty);
+    g_sweepDone = epicsEventMustCreate(epicsEventEmpty);
+    epicsThreadCreate("gateSweep", epicsThreadPriorityLow,
+                      epicsThreadGetStackSize(epicsThreadStackMedium), sweep_thread, NULL);
+}
+
+// Called by main() once iocsh() returns; main() then leaves without running static
+// destructors (see there). Previously the GateClient destructors (run when `clients` was
+// destroyed) destroyed the CA contexts while other statics were already gone: libca's shutdown
+// fires a disconnect callback for every channel, and ca_conn_cb() -> notify_stats_changed()
+// then walked the already-destroyed statEntries map. Order: stop our own background activity
+// (sweep thread, rate timer), then destroy the CA contexts, so upstream circuits are closed
+// cleanly. rsrv itself keeps running until the process exits; a downstream request arriving in
+// that window finds channels whose context is gone.
+void gate_shutdown(void) {
+    if (g_shuttingDown.exchange(true)) return;
+    if (g_sweepWake) {
+        epicsEventSignal(g_sweepWake);
+        epicsEventMustWait(g_sweepDone);
+    }
+    // epicsTimer::destroy() waits for an expire() in progress on the timer queue's thread.
+    delete g_rateStatsTimer;
+    g_rateStatsTimer = nullptr;
+    std::map<std::string, std::shared_ptr<GateClient>> doomed;
+    {
+        std::lock_guard<std::mutex> lock(channelsMutex);
+        doomed.swap(clients);
+    }
+    doomed.clear(); // ~GateClient: ca_context_destroy(), outside channelsMutex
 }
 
 
@@ -1003,13 +1213,12 @@ static RouteMatch match_routes_locked(const char* name, const char* hostname) {
     return result;
 }
 
-// Finds or creates the GateChannel for `name`, but never blocks: used both by the fast
-// UDP-search-reply path (gate_channel_exists(), which only needs a yes/no route match, always
-// with hostname=NULL) and as the first half of the TCP claim-channel path (see
-// gate_wait_channel_ready() below), where gateShim.c passes the requesting client's
-// self-reported hostname so a DENY FROM route can hide an otherwise-cached channel from just
-// that client. Routes are re-evaluated even on a channels-map cache hit -- a cache hit must
-// not bypass the per-client DENY FROM check.
+// Finds or creates the GateChannel for `name`, but never blocks: the first step of the TCP
+// claim-channel path (see gate_channel_claim()/gate_wait_channel_ready() below), where
+// gateShim.c passes the requesting client's self-reported hostname so a DENY FROM route can
+// hide an otherwise-cached channel from just that client. Routes are re-evaluated even on a
+// channels-map cache hit -- a cache hit must not bypass the per-client DENY FROM check. A new
+// channel only connects upstream; its subscriptions are created once it is claimed.
 void* gate_create_channel_for_client(const char* name, const char* hostname) {
 
     // Statistics PVs (gateInitStats) are gateway-internal: they bypass route/DENY matching
@@ -1073,26 +1282,43 @@ void* gate_create_channel(const char* name) {
     return gate_create_channel_for_client(name, NULL);
 }
 
+// The UDP search-reply path's yes/no answer: the same route matching as
+// gate_create_channel_for_client() (hostname unknown, so only a blanket DENY hides a name),
+// but without creating anything. Creating the channel here used to mean that a mere search --
+// any client's broadcast, typo or stale configuration -- started an upstream connection and
+// subscription that nothing ever cancelled.
 int gate_channel_exists(const char* name) {
-    return gate_create_channel(name) != NULL;
+    {
+        std::lock_guard<std::mutex> lock(statEntriesMutex);
+        if (statEntries.count(name)) return 1;
+    }
+    std::lock_guard<std::mutex> lock(channelsMutex);
+    std::lock_guard<std::mutex> rlock(routesMutex);
+    RouteMatch m = match_routes_locked(name, NULL);
+    if (!m.has_allow || m.denied) return 0;
+    auto cit = clients.find(m.allow_route->client_name);
+    return cit != clients.end() && cit->second->getCtx();
 }
 
-// Waits briefly for the eager DBE_VALUE subscription's first event, so a channel a
-// downstream client is actually claiming/connecting to (as opposed to just being searched
-// for) doesn't come back "connected" while still guaranteed to fail every get/monitor
+// Waits briefly for the data subscription's first event, so a channel a downstream client is
+// claiming doesn't come back "connected" while still guaranteed to fail every get/monitor
 // request until the async upstream connect+subscribe happens to land later -- the common
-// case in short-lived test fixtures, where every test starts against a cold gateway. Gives
-// up after a few seconds regardless (e.g. the upstream PV doesn't exist) rather than
-// blocking this thread forever. Deliberately separate from gate_create_channel() itself:
-// that also runs on the UDP search-reply path (gate_channel_exists()), which must stay fast
-// since the client's own connection-establishment doesn't wait on it at all.
+// case in short-lived test fixtures, where every test starts against a cold gateway, and
+// after the idle sweep cancelled an inactive channel's subscriptions. Must be called after
+// gate_channel_claim(), which is what creates that subscription. An unclaimed channel (e.g.
+// gateShim.c's dbNameToAddr()) has no data subscription, so only its connection is waited for.
+// Gives up after a few seconds regardless (e.g. the upstream PV doesn't exist) rather than
+// blocking this thread forever.
 void gate_wait_channel_ready(void* handle) {
     if (is_stat_handle(handle)) return; // no async upstream connect to wait for
     GateChannel* gchan = (GateChannel*)handle;
     std::unique_lock<std::mutex> lock(gchan->readyMutex);
     // 10s to match this test suite's own standard wait budget (cond.wait(timeout=10.0)),
     // rather than a shorter, arbitrary value that starts timing out under real system load.
-    gchan->readyCv.wait_for(lock, std::chrono::seconds(10), [&]{ return gchan->ready; });
+    gchan->readyCv.wait_for(lock, std::chrono::seconds(10), [&]{
+        return gchan->ready ||
+               (gchan->downstreamRefs.load() == 0 && ca_state(gchan->caChid) == cs_conn);
+    });
 }
 
 // Real (CA-wire-ordered, 0..6) native type/element count of the upstream channel, once
@@ -1128,11 +1354,17 @@ void gate_delete_channel(void* channel) {
 }
 
 // Marks a real channel as claimed by one more downstream dbChannel (see gate_delete_channel()
-// above for the release side). A no-op for statistics PVs.
+// above for the release side), and creates its data subscription and property watcher if they
+// don't exist (yet, or any more -- see sweep_idle_subscriptions()). A no-op for statistics PVs.
 void gate_channel_claim(void* handle) {
     if (is_stat_handle(handle)) return;
     GateChannel* gchan = (GateChannel*)handle;
-    gchan->downstreamRefs.fetch_add(1, std::memory_order_relaxed);
+    // Before taking maskMutex -- see sweep_idle_subscriptions().
+    gchan->downstreamRefs.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lock(gchan->maskMutex);
+        ensure_subscriptions_locked(gchan);
+    }
     notify_stats_changed();
 }
 
@@ -1184,9 +1416,9 @@ int gate_get_count(void* handle, int buffer_type, void* pbuffer, long* nRequest,
         {
             std::lock_guard<std::mutex> lock(gchan->maskMutex);
             if (gchan->maskSubs.empty()) return -1;
-            // Prefer the eager default subscription for plain gets, since a
-            // DBE_LOG/DBE_ALARM-only subscription may have staler data.
-            auto it = gchan->maskSubs.find(GATE_DEFAULT_MASK);
+            // Prefer the data subscription for plain gets, since e.g. a DBE_LOG-only
+            // subscription may have staler data.
+            auto it = gchan->maskSubs.find(GATE_DATA_MASK);
             if (it == gchan->maskSubs.end()) it = gchan->maskSubs.begin();
             msub = it->second;
         }
@@ -1271,12 +1503,11 @@ void* gate_add_event(void* channel, gate_event_callback* cb, void* user_arg, voi
         return (void*)sub;
     }
     GateChannel* gchan = (GateChannel*)channel;
-    auto msub = get_or_create_mask_sub(gchan, gchan->caChid, select);
-    auto* usub = new GateChannel::MaskSub::UserSub{(void (*)(void*, void*, int, void*))cb, user_arg, real_dbchan, msub.get(), q};
+    auto* usub = new GateChannel::MaskSub::UserSub{(void (*)(void*, void*, int, void*))cb, user_arg, real_dbchan, nullptr, q};
     // Every new CA monitor subscription gets one immediate delivery of the channel's current
     // value, regardless of whether other subscribers already exist for the same upstream mask
-    // (e.g. this downstream client happens to request the same mask as the eager default
-    // subscription set up in ca_conn_cb). Without this, a subscriber joining after that first
+    // (e.g. this downstream client happens to request the same mask as the data subscription
+    // created on claim). Without this, a subscriber joining after that first
     // upstream event already fired and got cached would never see an initial value at all --
     // it'd be one event permanently short, since ca_event_cb() only notifies subscribers
     // present in userSubs *at delivery time*.
@@ -1286,9 +1517,14 @@ void* gate_add_event(void* channel, gate_event_callback* cb, void* user_arg, voi
     // concurrent event landing between the two would be delivered twice: once by
     // ca_event_cb()'s loop, which would already see usub in userSubs, and once by the
     // immediate-delivery fallback below, which would see that same event's data as lastData.
+    // Looking up the MaskSub and registering with it also happen under maskMutex, so the idle
+    // sweep can't remove a MaskSub that is just gaining its first subscriber.
     std::shared_ptr<GateData> data;
     {
-        std::lock_guard<std::mutex> lock(msub->mtx);
+        std::lock_guard<std::mutex> lock(gchan->maskMutex);
+        auto msub = get_or_create_mask_sub_locked(gchan, select);
+        usub->owner = msub.get();
+        std::lock_guard<std::mutex> lock2(msub->mtx);
         msub->userSubs.push_back(usub);
         data = msub->lastData;
     }
@@ -1339,6 +1575,21 @@ void gate_cancel_event(void* event_id) {
     }
     if (usub->queue) gate_queue_purge_owner(usub->queue, usub);
     delete usub;
+    // The MaskSub and its upstream subscription stay for now: sweep_idle_subscriptions()
+    // cancels them once they've gone unused for g_unsubscribeDelay.
+}
+
+// gateSetUnsubscribeDelay <seconds>: how long an upstream subscription nothing uses any more
+// is kept before being cancelled -- see sweep_idle_subscriptions(). Keeping it for a while
+// avoids resubscribing (and waiting for fresh data) when clients come and go in quick
+// succession; for large, fast-updating arrays (images) a short delay saves upstream bandwidth.
+void gate_set_unsubscribe_delay_cmd(double seconds) {
+    if (seconds < 0) {
+        errlogPrintf("gateSetUnsubscribeDelay: delay must be >= 0 (got %g), ignoring\n", seconds);
+        return;
+    }
+    g_unsubscribeDelay.store(seconds);
+    errlogPrintf("gateSetUnsubscribeDelay: idle upstream subscriptions are cancelled after %g s\n", seconds);
 }
 
 void gate_create_client_cmd(const char* name, const char* addr_list, int auto_addr, int port) {

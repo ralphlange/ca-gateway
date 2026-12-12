@@ -3,6 +3,8 @@
 #include <iocsh.h>
 #include <epicsExit.h>
 #include <iostream>
+#include <cstdio>
+#include <cstdlib>
 
 /* iocshFuncDef gained a trailing `usage` string field in Base 7.0 (flagged by its own
  * IOCSHFUNCDEF_HAS_USAGE feature-detection macro); Base 3.15's is one field shorter. */
@@ -70,6 +72,12 @@ static const iocshFuncDef qrDef = GATE_IOCSH_FUNCDEF("gateQueueReport", 1, qrAs,
     "Report downstream delivery queue totals (level > 0: also per connected client)");
 static void qrCall(const iocshArgBuf *a) { gate_queue_report_cmd(a[0].ival); }
 
+static const iocshArg udA0 = { "seconds", iocshArgDouble };
+static const iocshArg * const udAs[] = { &udA0 };
+static const iocshFuncDef udDef = GATE_IOCSH_FUNCDEF("gateSetUnsubscribeDelay", 1, udAs,
+    "Cancel upstream subscriptions after they've been unused for this long (default 30 s)");
+static void udCall(const iocshArgBuf *a) { gate_set_unsubscribe_delay_cmd(a[0].dval); }
+
 void gateIocRegister(void) {
     iocshRegister(&clDef, clCall);
     iocshRegister(&pvDef, pvCall);
@@ -81,6 +89,7 @@ void gateIocRegister(void) {
     iocshRegister(&pfDef, pfCall);
     iocshRegister(&qlDef, qlCall);
     iocshRegister(&qrDef, qrCall);
+    iocshRegister(&udDef, udCall);
 }
 }
 
@@ -88,5 +97,16 @@ int main(int argc, char *argv[]) {
     gate_init(); rsrvIocRegister(); gateIocRegister();
     if (rsrv_psrv) { if (rsrv_psrv->init) rsrv_psrv->init(); if (rsrv_psrv->run) rsrv_psrv->run(); }
     std::cout << "CA Gateway (rsrv-based) starting..." << std::endl;
-    iocsh(NULL); return 0;
+    iocsh(NULL);
+    // Never return from main(): rsrv's server and per-client threads keep running until the
+    // process ends (rsrv has no shutdown in the supported Base versions), so static destructors
+    // would race them -- e.g. a downstream client disconnecting during exit tore down its event
+    // queue (gate_queue_destroy) while g_queues was already destroyed. Tear down our own side
+    // (gate_shutdown), run Base's epicsAtExit handlers (errlog and logClient flush there), flush
+    // stdio (which covers the put-log file) and leave without running static destructors.
+    gate_shutdown();
+    epicsExitCallAtExits();
+    std::cout.flush();
+    fflush(NULL);
+    std::_Exit(0);
 }
