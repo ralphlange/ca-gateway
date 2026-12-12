@@ -60,7 +60,7 @@ struct GateData {
 // every frame crossing the upstream network, and being copied and cached, twice.
 //
 // Upstream limit/precision/units/enum-string changes are tracked by a separate DBE_PROPERTY
-// "property watcher" subscription (GateChannel::propEvid) of type DBR_CTRL_<native> and count
+// "property watcher" subscription (GateChannel::propWatch) of type DBR_CTRL_<native> and count
 // 1: it delivers exactly the metadata (gchan->meta, served by gate_get_count() no matter which
 // masksub's event triggered delivery) without ever carrying the array itself. That is what
 // keeps CTRL/GR-formatted responses accurate for e.g. a plain DBE_VALUE-only downstream
@@ -255,9 +255,16 @@ struct GateChannel {
     };
     std::map<unsigned int, std::shared_ptr<MaskSub>> maskSubs;
     // The DBE_PROPERTY property watcher (see GATE_DATA_MASK's comment); exists exactly as long
-    // as the GATE_DATA_MASK entry in maskSubs has an upstream subscription.
-    evid propEvid = NULL;
-    // Guards maskSubs and propEvid. Never call ca_clear_subscription() while holding it: that
+    // as the GATE_DATA_MASK entry in maskSubs has an upstream subscription. Its own object
+    // (the subscription's callback argument), so that, like MaskSub::released, a late event of
+    // a watcher the sweep already cancelled can't count for its successor.
+    struct PropWatch {
+        struct GateChannel* gchan = nullptr;
+        evid caEvid = NULL;
+        bool released = false; // guarded by gchan->readyMutex
+    };
+    std::shared_ptr<PropWatch> propWatch;
+    // Guards maskSubs and propWatch. Never call ca_clear_subscription() while holding it: that
     // waits for this context's callbacks to finish, and ca_conn_cb() takes this mutex.
     std::mutex maskMutex;
 
@@ -272,14 +279,27 @@ struct GateChannel {
     // watcher exist (whenever connected); once 0 for g_unsubscribeDelay, the sweep cancels them.
     std::atomic<int> downstreamRefs{0};
 
-    // Signaled once the current data (GATE_DATA_MASK) subscription delivers its first event,
-    // so a claiming client can wait briefly for real data instead of being handed a channel
-    // that will fail every get/monitor request until the upstream connection happens to land.
-    // Reset when the sweep cancels the data subscription (its cached data goes with it).
-    // Also signaled on upstream connect, for gate_wait_channel_ready()'s unclaimed case.
+    // `ready` is set once the current data (GATE_DATA_MASK) subscription *and* the current
+    // property watcher have both delivered their first event, so a claiming client can wait
+    // briefly for real data instead of being handed a channel that will fail every get/monitor
+    // request until the upstream connection happens to land -- and whose first DBR_CTRL/GR
+    // reply would lack units, limits, precision and enum strings, as `meta` is only filled by
+    // the watcher's events. (The two first events arrive in no fixed order: both come from the
+    // IOC's event task.) All reset when the sweep cancels the subscriptions. readyCv is also
+    // signaled on upstream connect, for gate_wait_channel_ready()'s unclaimed case.
     std::mutex readyMutex;
     std::condition_variable readyCv;
+    bool dataReady = false;
+    bool metaReady = false;
     bool ready = false;
+
+    // Caller holds readyMutex.
+    void update_ready_locked() {
+        if (!ready && dataReady && metaReady) {
+            ready = true;
+            readyCv.notify_all();
+        }
+    }
 
     GateChannel(const std::string& client_name, const std::string& upstream_name, ca_client_context* ctx)
         : clientName(client_name), upstreamName(upstream_name), caChid(NULL), caCtx(ctx) {
@@ -461,9 +481,8 @@ private:
 };
 static RateStatsTimer* g_rateStatsTimer = nullptr;
 
-// Set by gate_shutdown(). Destroying the upstream CA contexts there fires a disconnect callback
-// for every connected channel; with this set, ca_conn_cb() and notify_stats_changed() ignore
-// them rather than updating statistics nobody will read.
+// Set by gate_shutdown(): from then on ca_conn_cb() and notify_stats_changed() skip their
+// work rather than updating statistics nobody will read.
 static std::atomic<bool> g_shuttingDown{false};
 static std::once_flag g_rateStatsTimerOnce;
 
@@ -1025,12 +1044,20 @@ static void refresh_static_meta(GateChannel* gchan, chid ch, std::shared_ptr<Gat
 // events -- the initial one when the subscription is created, then one per upstream property
 // change -- carry the channel's metadata themselves, so no separate get is needed.
 static void ca_prop_cb(struct event_handler_args args) {
-    GateChannel* gchan = (GateChannel*)args.usr;
+    GateChannel::PropWatch* pw = (GateChannel::PropWatch*)args.usr;
+    GateChannel* gchan = pw->gchan;
     if (args.status != ECA_NORMAL || !args.dbr) return;
     g_upstreamRate.record(dbr_size_n(args.type, args.count));
     int dbf = gate_dbr_to_dbf(args.type);
-    std::lock_guard<std::mutex> lock(gchan->metaMutex);
-    gate_format_extract_meta(dbf, args.dbr, &gchan->meta);
+    {
+        std::lock_guard<std::mutex> lock(gchan->metaMutex);
+        gate_format_extract_meta(dbf, args.dbr, &gchan->meta);
+    }
+    std::lock_guard<std::mutex> lock(gchan->readyMutex);
+    if (!pw->released && !gchan->metaReady) {
+        gchan->metaReady = true;
+        gchan->update_ready_locked();
+    }
 }
 
 // Upstream subscriptions are always created with type (DBR_TIME_STRING + native field type),
@@ -1081,9 +1108,9 @@ static void ca_event_cb(struct event_handler_args args) {
         std::lock_guard<std::mutex> lock(gchan->readyMutex);
         // A late event of a data subscription the sweep already cancelled must not mark the
         // channel ready: its successor (if any) has no cached data yet.
-        if (!gchan->ready && !msub->released) {
-            gchan->ready = true;
-            gchan->readyCv.notify_all();
+        if (!gchan->dataReady && !msub->released) {
+            gchan->dataReady = true;
+            gchan->update_ready_locked();
         }
     }
     if (isProperty) {
@@ -1136,14 +1163,24 @@ static std::shared_ptr<GateChannel::MaskSub> get_or_create_mask_sub_locked(GateC
 static void ensure_subscriptions_locked(GateChannel* gchan) {
     if (ca_state(gchan->caChid) != cs_conn) return;
     if (gchan->downstreamRefs.load() > 0) {
-        get_or_create_mask_sub_locked(gchan, GATE_DATA_MASK);
-        if (!gchan->propEvid) {
+        // The watcher first: the channel is only ready once both have delivered (see
+        // GateChannel::ready), and the IOC sends the first events in subscription order.
+        if (!gchan->propWatch) {
+            auto pw = std::make_shared<GateChannel::PropWatch>();
+            pw->gchan = gchan;
             short ctrl_type = (short)(ca_field_type(gchan->caChid) + 28); // DBR_CTRL_STRING(28) + native
             CaContextGuard guard(gchan->caCtx);
-            if (ca_create_subscription(ctrl_type, 1, gchan->caChid, DBE_PROPERTY, ca_prop_cb, gchan, &gchan->propEvid) != ECA_NORMAL)
-                gchan->propEvid = NULL;
+            if (ca_create_subscription(ctrl_type, 1, gchan->caChid, DBE_PROPERTY, ca_prop_cb, pw.get(), &pw->caEvid) == ECA_NORMAL) {
+                gchan->propWatch = pw;
+            } else {
+                // No metadata will come: don't make claims wait for it.
+                std::lock_guard<std::mutex> lock(gchan->readyMutex);
+                gchan->metaReady = true;
+                gchan->update_ready_locked();
+            }
             ca_flush_io();
         }
+        get_or_create_mask_sub_locked(gchan, GATE_DATA_MASK);
     }
     for (auto& kv : gchan->maskSubs) subscribe_mask_sub_locked(gchan, kv.second.get());
 }
@@ -1228,7 +1265,7 @@ static void sweep_idle_subscriptions() {
     }
     for (auto& gchan : chans) {
         std::vector<std::shared_ptr<GateChannel::MaskSub>> dropped;
-        evid propEvid = NULL;
+        std::shared_ptr<GateChannel::PropWatch> propWatch;
         {
             std::lock_guard<std::mutex> lock(gchan->maskMutex);
             // Checked under maskMutex: gate_channel_claim() increments it before taking
@@ -1257,21 +1294,23 @@ static void sweep_idle_subscriptions() {
                     continue;
                 }
                 if (msub->mask == GATE_DATA_MASK) {
-                    propEvid = gchan->propEvid;
-                    gchan->propEvid = NULL;
+                    propWatch.swap(gchan->propWatch);
                     std::lock_guard<std::mutex> l(gchan->readyMutex);
                     msub->released = true;
-                    gchan->ready = false;
+                    if (propWatch) propWatch->released = true;
+                    gchan->ready = gchan->dataReady = gchan->metaReady = false;
                 }
                 dropped.push_back(msub);
                 it = gchan->maskSubs.erase(it);
             }
         }
-        if (dropped.empty() && !propEvid) continue;
+        if (dropped.empty() && !propWatch) continue;
+        // Holding `dropped` and `propWatch` until the subscriptions are cleared keeps a callback
+        // still running for one of them from touching freed memory.
         CaContextGuard guard(gchan->caCtx);
         for (auto& msub : dropped)
             if (msub->caEvid) ca_clear_subscription(msub->caEvid);
-        if (propEvid) ca_clear_subscription(propEvid);
+        if (propWatch) ca_clear_subscription(propWatch->caEvid);
         ca_flush_io();
     }
 }
@@ -1301,14 +1340,16 @@ void gate_init(void) {
                       epicsThreadGetStackSize(epicsThreadStackMedium), sweep_thread, NULL);
 }
 
-// Called by main() once iocsh() returns; main() then leaves without running static
-// destructors (see there). Previously the GateClient destructors (run when `clients` was
-// destroyed) destroyed the CA contexts while other statics were already gone: libca's shutdown
-// fires a disconnect callback for every channel, and ca_conn_cb() -> notify_stats_changed()
-// then walked the already-destroyed statEntries map. Order: stop our own background activity
-// (sweep thread, rate timer), then destroy the CA contexts, so upstream circuits are closed
-// cleanly. rsrv itself keeps running until the process exits; a downstream request arriving in
-// that window finds channels whose context is gone.
+// Called by main() once iocsh() returns; main() then runs Base's epicsAtExit handlers and
+// leaves via _Exit() without running static destructors (see there). Stops our own background
+// activity (sweep thread, rate timer) and nothing else: rsrv has no shutdown, so its server,
+// per-client and queue-reader threads keep serving downstream requests until the process ends,
+// and every one of those can reach libca (a put, a new claim's ca_create_channel(), a new
+// monitor's ca_create_subscription(), ca_state() in a statistics getter). The upstream CA
+// contexts therefore stay alive until _Exit(), which closes their circuits like any other
+// socket. (They used to be destroyed here, leaving every chid dangling while rsrv still used
+// them; libca registers no exit handlers, so nothing else tears them down.) g_shuttingDown
+// stops notify_stats_changed() and ca_conn_cb() from doing work nobody will see.
 void gate_shutdown(void) {
     if (g_shuttingDown.exchange(true)) return;
     if (g_sweepWake) {
@@ -1318,12 +1359,6 @@ void gate_shutdown(void) {
     // epicsTimer::destroy() waits for an expire() in progress on the timer queue's thread.
     delete g_rateStatsTimer;
     g_rateStatsTimer = nullptr;
-    std::map<std::string, std::shared_ptr<GateClient>> doomed;
-    {
-        std::lock_guard<std::mutex> lock(channelsMutex);
-        doomed.swap(clients);
-    }
-    doomed.clear(); // ~GateClient: ca_context_destroy(), outside channelsMutex
 }
 
 

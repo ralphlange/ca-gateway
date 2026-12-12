@@ -154,8 +154,8 @@ int main(int argc, char *argv[]) {
     // Never return from main(): rsrv's server and per-client threads keep running until the
     // process ends (rsrv has no shutdown in the supported Base versions), so static destructors
     // would race them -- e.g. a downstream client disconnecting during exit tore down its event
-    // queue (gate_queue_destroy) while g_queues was already destroyed. Tear down our own side
-    // (gate_shutdown), run Base's epicsAtExit handlers (errlog and logClient flush there), flush
+    // queue (gate_queue_destroy) while g_queues was already destroyed. Stop our own background
+    // threads (gate_shutdown; the upstream CA contexts stay up for rsrv), run Base's epicsAtExit handlers (errlog and logClient flush there), flush
     // stdio (which covers the put-log file) and leave without running static destructors.
     gate_shutdown();
     epicsExitCallAtExits();
