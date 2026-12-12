@@ -125,6 +125,12 @@ static const iocshFuncDef udDef = GATE_IOCSH_FUNCDEF("gateSetUnsubscribeDelay", 
     "Cancel upstream subscriptions after they've been unused for this long (default 30 s)");
 static void udCall(const iocshArgBuf *a) { gate_set_unsubscribe_delay_cmd(a[0].dval); }
 
+static const iocshArg dtA0 = { "seconds", iocshArgDouble };
+static const iocshArg * const dtAs[] = { &dtA0 };
+static const iocshFuncDef dtDef = GATE_IOCSH_FUNCDEF("gateSetDeadTimeout", 1, dtAs,
+    "Remove unclaimed upstream channels that haven't connected after this long (default 120 s; 0: never)");
+static void dtCall(const iocshArgBuf *a) { gate_set_dead_timeout_cmd(a[0].dval); }
+
 void gateIocRegister(void) {
     iocshRegister(&clDef, clCall);
     iocshRegister(&svDef, svCall);
@@ -143,6 +149,7 @@ void gateIocRegister(void) {
     iocshRegister(&qlDef, qlCall);
     iocshRegister(&qrDef, qrCall);
     iocshRegister(&udDef, udCall);
+    iocshRegister(&dtDef, dtCall);
 }
 }
 

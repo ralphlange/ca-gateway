@@ -3,7 +3,8 @@ Upstream subscriptions follow downstream demand:
 
 - a UDP search starts the upstream connection, but subscribes to nothing, and is only
   answered once that connection is up (so a name no IOC has is never answered); a channel
-  nobody claims is removed after the unsubscribe delay;
+  nobody claims is removed after the unsubscribe delay, one that never connects after the
+  dead timeout (gateSetDeadTimeout);
 - a downstream monitor with the common DBE_VALUE|DBE_ALARM mask shares the gateway's own data
   subscription instead of adding a second one with the same payload;
 - once no downstream client uses a channel any more, its upstream subscriptions are
@@ -133,6 +134,22 @@ def test_unclaimed_search_channels_are_removed():
         assert stats.pvtotal == 0
         # And found again on the next search.
         assert search_until_answered("gateway:fast:cnt")
+
+
+def test_dead_channels_are_removed():
+    """A searched-for name no IOC serves is kept for gateSetDeadTimeout, then removed."""
+    with lifecycle_env("gateSetUnsubscribeDelay 0", "gateSetDeadTimeout 5"):
+        assert not udp_search("gateway:no:such:pv", config.default_gateway_port, timeout=0.5)
+        stats = conftest.GatewayStats()
+        assert stats.pvtotal == 1
+        time.sleep(1.5)  # well past the unsubscribe delay: still there
+        stats.update()
+        assert stats.pvtotal == 1
+        deadline = time.monotonic() + 10.0
+        while stats.pvtotal and time.monotonic() < deadline:
+            time.sleep(0.5)
+            stats.update()
+        assert stats.pvtotal == 0
 
 
 def test_value_alarm_monitor_shares_data_subscription():

@@ -73,6 +73,13 @@ static const unsigned int GATE_DATA_MASK = DBE_VALUE | DBE_ALARM;
 // the idle-subscription sweep thread (see sweep_idle_subscriptions()) once per second.
 static std::atomic<double> g_unsubscribeDelay{30.0};
 
+// How long an upstream channel that no claim has bound may stay unconnected before it is removed
+// (gateSetDeadTimeout, like the old CA Gateway's -dead option, whose default it shares; 0 =
+// never). Counted from the channel's creation: CA can't tell a slowly connecting PV from a name
+// no IOC serves, and clients keep searching for dead names, so it must not restart on every
+// search. A later search for the name just creates the channel anew.
+static std::atomic<double> g_deadTimeout{120.0};
+
 // Appends ":port" to each whitespace-separated address that doesn't already specify one.
 // EPICS_CA_SERVER_PORT is process-wide and also governs the Gateway's own CAS listening
 // port (set via the environment before the process starts) -- if the upstream client just
@@ -215,6 +222,7 @@ struct GateChannel {
     bool bound = false;
     int probeRefs = 0;
     std::chrono::steady_clock::time_point lastTouched = std::chrono::steady_clock::now();
+    const std::chrono::steady_clock::time_point createdAt = std::chrono::steady_clock::now();
 
     // Created with make_shared (get_or_create_mask_sub_locked()); shared_from_this() lets a
     // deferred property-change delivery (MetaRefreshCtx) keep its MaskSub alive even if the
@@ -1217,6 +1225,21 @@ static bool is_connected(const GateChannel* c) {
     return c->caChid && ca_state(c->caChid) == cs_conn;
 }
 
+// Clears channels already erased from `channels` (under channelsMutex, so nothing can find,
+// bind or count them any more). Called without any gateway lock held: ca_clear_channel() waits
+// for the channel's callbacks in progress, and ca_conn_cb() takes channelsMutex through
+// notify_stats_changed().
+static void drop_unused_channels(std::vector<std::shared_ptr<GateChannel>>& unused) {
+    if (unused.empty()) return;
+    for (auto& c : unused) {
+        CaContextGuard guard(c->caCtx);
+        ca_clear_channel(c->caChid);
+        ca_flush_io();
+    }
+    unused.clear();
+    notify_stats_changed(); // "pvtotal"/"connected"/"inactive" may have changed
+}
+
 // Cancels upstream subscriptions that have gone unused for g_unsubscribeDelay: a MaskSub with
 // no downstream subscribers left, and the data subscription plus property watcher of a channel
 // no downstream client claims any more. Without this, one client merely looking at a PV once
@@ -1232,18 +1255,18 @@ static bool is_connected(const GateChannel* c) {
 // from touching freed memory.
 //
 // It also removes upstream channels that a UDP search created but no claim ever bound (see
-// gate_channel_exists()), once nobody has searched for them for g_unsubscribeDelay -- but only
-// connected ones (a client found the name but never connected to it). One still connecting is
-// kept however long that takes: removing it would restart the upstream search on the next
-// downstream search, so with a short delay a slowly connecting PV could never be found. (CA
-// can't tell "still connecting" from "no IOC has this name", so channels for names nobody
-// serves are kept too.) Such a channel has no views and no subscriptions; it is erased from `channels` under
-// channelsMutex (so nothing can find, bind or count it any more) and cleared afterwards
-// without it -- ca_clear_channel() waits for the channel's callbacks in progress, and
-// ca_conn_cb() takes channelsMutex through notify_stats_changed().
+// gate_channel_exists()): a connected one once nobody has searched for it for
+// g_unsubscribeDelay (a client found the name but never connected to it), an unconnected one
+// once it has existed for g_deadTimeout (gateSetDeadTimeout; a slowly connecting PV must get
+// longer than the unsubscribe delay, or with a short delay its upstream search would restart
+// on every downstream search and it could never be found, while names no IOC serves must not
+// accumulate, each with its own upstream search, for good). Such a channel has no views and no
+// subscriptions; drop_unused_channels() clears it.
 static void sweep_idle_subscriptions() {
     auto now = std::chrono::steady_clock::now();
     auto delay = std::chrono::duration<double>(g_unsubscribeDelay.load());
+    double deadTimeout = g_deadTimeout.load();
+    auto dead = std::chrono::duration<double>(deadTimeout);
     std::vector<std::shared_ptr<GateChannel>> chans;
     std::vector<std::shared_ptr<GateChannel>> unused;
     {
@@ -1251,8 +1274,9 @@ static void sweep_idle_subscriptions() {
         chans.reserve(channels.size());
         for (auto it = channels.begin(); it != channels.end(); ) {
             GateChannel* c = it->second.get();
-            if (!c->bound && c->probeRefs == 0 && c->downstreamRefs.load() == 0 &&
-                is_connected(c) && now - c->lastTouched >= delay) {
+            bool expired = is_connected(c) ? now - c->lastTouched >= delay
+                                           : deadTimeout > 0 && now - c->createdAt >= dead;
+            if (!c->bound && c->probeRefs == 0 && c->downstreamRefs.load() == 0 && expired) {
                 unused.push_back(it->second);
                 it = channels.erase(it);
                 continue;
@@ -1261,15 +1285,7 @@ static void sweep_idle_subscriptions() {
             ++it;
         }
     }
-    for (auto& c : unused) {
-        CaContextGuard guard(c->caCtx);
-        ca_clear_channel(c->caChid);
-        ca_flush_io();
-    }
-    if (!unused.empty()) {
-        unused.clear();
-        notify_stats_changed(); // "pvtotal"/"connected"/"inactive" may have changed
-    }
+    drop_unused_channels(unused);
     for (auto& gchan : chans) {
         std::vector<std::shared_ptr<GateChannel::MaskSub>> dropped;
         std::shared_ptr<GateChannel::PropWatch> propWatch;
@@ -1467,6 +1483,23 @@ static std::shared_ptr<GateChannel> get_channel_locked(const std::string& client
     return gchan;
 }
 
+// The first of the candidates' existing channels for `upstream` that is connected, in
+// candidate order, without creating any. Search and claim use it before get_channel_locked():
+// once one client serves the name, there's no reason to (re)create channels on the others --
+// they could never connect, and would search upstream until the dead timeout. Caller holds
+// channelsMutex.
+static std::shared_ptr<GateChannel> find_connected_locked(const std::vector<std::string>& candidates,
+                                                          const std::string& upstream) {
+    for (const auto& c : candidates) {
+        auto it = channels.find(ChannelKey(c, upstream));
+        if (it != channels.end() && is_connected(it->second.get())) {
+            it->second->lastTouched = std::chrono::steady_clock::now();
+            return it->second;
+        }
+    }
+    return nullptr;
+}
+
 static void flush_new_channels(const std::vector<std::shared_ptr<GateChannel>>& created) {
     if (created.empty()) return;
     for (auto& c : created) {
@@ -1506,6 +1539,23 @@ static GateStatEntry* find_stat(const GateServer* srv, const char* name) {
     return it->second.get();
 }
 
+// Once a claim has bound `winner`, the other candidates for the same upstream name that haven't
+// connected have nothing left to find: erases them from `channels` into `losers`, for
+// drop_unused_channels(), unless something else uses them (bound by another view, or waited on
+// by another claim). Connected ones are left to the sweep, like any unclaimed channel. Caller
+// holds channelsMutex.
+static void take_losers_locked(const std::vector<std::shared_ptr<GateChannel>>& chans,
+                               const GateChannel* winner,
+                               std::vector<std::shared_ptr<GateChannel>>& losers) {
+    for (const auto& ch : chans) {
+        if (ch.get() == winner || ch->bound || ch->probeRefs > 0 || is_connected(ch.get())) continue;
+        auto it = channels.find(ChannelKey(ch->clientName, ch->upstreamName));
+        if (it == channels.end() || it->second != ch) continue; // already removed
+        channels.erase(it);
+        losers.push_back(ch);
+    }
+}
+
 // How long a claim waits for the first of several candidate clients to connect, matching
 // gate_wait_channel_ready()'s budget.
 static const std::chrono::seconds CLAIM_CONNECT_TIMEOUT(10);
@@ -1517,9 +1567,10 @@ static const std::chrono::seconds CLAIM_CONNECT_TIMEOUT(10);
 //
 // With one candidate client, its channel is bound at once (gate_wait_channel_ready() then
 // waits for data). With several -- a route without a client on a server with several -- the
-// first candidate already connected wins, in configured order; if none is, the claim starts
-// all of them and waits for the first to connect, as p4p's gateway searches all of a server's
-// clients. Usually a UDP search has already started them (gate_channel_exists()).
+// first candidate already connected wins, in configured order, and the others' unconnected
+// channels are cleared; if none is connected, the claim starts all of them and waits for the
+// first to connect, as p4p's gateway searches all of a server's clients. Usually a UDP search
+// has already started them (gate_channel_exists()).
 void* gate_create_channel_for_client(const char* name, unsigned int local, unsigned short localPort,
                                      unsigned int peer) {
     GateServer* srv = server_for_local(local, localPort);
@@ -1532,27 +1583,39 @@ void* gate_create_channel_for_client(const char* name, unsigned int local, unsig
 
     std::vector<std::shared_ptr<GateChannel>> created;
     std::vector<std::shared_ptr<GateChannel>> chans;
+    std::vector<std::shared_ptr<GateChannel>> losers;
     GateView* view = nullptr;
     {
         std::lock_guard<std::mutex> lock(channelsMutex);
-        for (const auto& c : candidates) {
-            bool isNew = false;
-            auto ch = get_channel_locked(c, m.upstream, isNew);
-            if (!ch) continue;
-            if (isNew) created.push_back(ch);
-            chans.push_back(ch);
-        }
-        if (chans.size() == 1) {
-            view = get_view_locked(srv, name, chans[0], m);
-        } else {
-            for (auto& ch : chans) {
-                if (is_connected(ch.get())) { view = get_view_locked(srv, name, ch, m); break; }
+        if (candidates.size() > 1) {
+            // One client already serves the name: bind it, create nothing on the others, and
+            // clear their channels an earlier search left still connecting.
+            if (auto ch = find_connected_locked(candidates, m.upstream)) {
+                view = get_view_locked(srv, name, ch, m);
+                std::vector<std::shared_ptr<GateChannel>> existing;
+                for (const auto& c : candidates) {
+                    auto it = channels.find(ChannelKey(c, m.upstream));
+                    if (it != channels.end()) existing.push_back(it->second);
+                }
+                take_losers_locked(existing, ch.get(), losers);
             }
-            if (!view)
-                for (auto& ch : chans) ch->probeRefs++;
+        }
+        if (!view) {
+            for (const auto& c : candidates) {
+                bool isNew = false;
+                auto ch = get_channel_locked(c, m.upstream, isNew);
+                if (!ch) continue;
+                if (isNew) created.push_back(ch);
+                chans.push_back(ch);
+            }
+            if (chans.size() == 1)
+                view = get_view_locked(srv, name, chans[0], m);
+            else
+                for (auto& ch : chans) ch->probeRefs++; // none connected: wait below
         }
     }
     flush_new_channels(created);
+    drop_unused_channels(losers);
     if (view || chans.empty()) return (void*)view;
 
     // Several candidates, none connected yet: wait for the first. probeRefs keeps the sweep
@@ -1564,12 +1627,16 @@ void* gate_create_channel_for_client(const char* name, unsigned int local, unsig
             return false;
         });
     }
-    std::lock_guard<std::mutex> lock(channelsMutex);
-    for (auto& ch : chans) {
-        if (!view && is_connected(ch.get())) view = get_view_locked(srv, name, ch, m);
-        ch->probeRefs--;
-        ch->lastTouched = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(channelsMutex);
+        for (auto& ch : chans) {
+            if (!view && is_connected(ch.get())) view = get_view_locked(srv, name, ch, m);
+            ch->probeRefs--;
+            ch->lastTouched = std::chrono::steady_clock::now();
+        }
+        if (view) take_losers_locked(chans, view->chan.get(), losers);
     }
+    drop_unused_channels(losers);
     return (void*)view;
 }
 
@@ -1593,6 +1660,7 @@ int gate_channel_exists(const char* name, unsigned int local, unsigned short loc
     bool found = false;
     {
         std::lock_guard<std::mutex> lock(channelsMutex);
+        if (find_connected_locked(candidates, m.upstream)) return 1;
         for (const auto& c : candidates) {
             bool isNew = false;
             auto ch = get_channel_locked(c, m.upstream, isNew);
@@ -1899,6 +1967,20 @@ void gate_cancel_event(void* event_id) {
     delete usub;
     // The MaskSub and its upstream subscription stay for now: sweep_idle_subscriptions()
     // cancels them once they've gone unused for g_unsubscribeDelay.
+}
+
+// gateSetDeadTimeout <seconds>: how long an upstream channel created by a search, and never
+// claimed, may stay unconnected before it is removed -- see g_deadTimeout. 0: never.
+void gate_set_dead_timeout_cmd(double seconds) {
+    if (seconds < 0) {
+        errlogPrintf("gateSetDeadTimeout: timeout must be >= 0 (got %g), ignoring\n", seconds);
+        return;
+    }
+    g_deadTimeout.store(seconds);
+    if (seconds > 0)
+        errlogPrintf("gateSetDeadTimeout: unclaimed upstream channels that haven't connected are removed after %g s\n", seconds);
+    else
+        errlogPrintf("gateSetDeadTimeout: unclaimed upstream channels that haven't connected are kept\n");
 }
 
 // gateSetUnsubscribeDelay <seconds>: how long an upstream subscription nothing uses any more

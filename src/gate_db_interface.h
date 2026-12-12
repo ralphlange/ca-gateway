@@ -45,6 +45,8 @@ void* gate_add_event(void* channel, gate_event_callback* cb, void* user_arg, voi
 void gate_cancel_event(void* event_id);
 // How long an unused upstream subscription is kept before being cancelled (gateSetUnsubscribeDelay).
 void gate_set_unsubscribe_delay_cmd(double seconds);
+// How long an unclaimed upstream channel may stay unconnected before removal (gateSetDeadTimeout; 0 = never).
+void gate_set_dead_timeout_cmd(double seconds);
 // --- Per-downstream-client delivery queue, one per rsrv client event context (client->evuser).
 // Decouples upstream CA callbacks from blocking writes to one client's socket, so a client that
 // stops draining can't stall its whole upstream circuit -- see GateLogic.cpp's GateClientQueue.

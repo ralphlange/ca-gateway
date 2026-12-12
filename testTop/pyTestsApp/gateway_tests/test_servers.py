@@ -26,6 +26,7 @@ SERVER3_PORT = config.default_gateway_port + 1
 IOC_A_DB = """
 record(ao, "mcA:val") { field(VAL, "1") }
 record(ao, "mcA:other") { field(VAL, "11") }
+record(ao, "mcA:third") { field(VAL, "3") }
 """
 
 IOC_B_DB = """
@@ -140,3 +141,20 @@ def test_same_address_other_port(two_servers):
         assert get_value("gw3:pvtotal") >= 1
     with server_env("127.0.0.1"):
         assert_not_found("gw3:pvtotal")
+
+
+def test_losing_candidates_are_cleared(two_servers):
+    """
+    gw2 searches mcA:third on both of its clients; once a claim has bound IOC A's channel,
+    clientB's (which can never connect) is cleared, so one upstream channel is left, and
+    later searches don't bring it back.
+    """
+    with server_env(SERVER2):
+        before = get_value("gw2:pvtotal")
+        assert get_value("mcA:third") == 3
+        assert get_value("gw2:pvtotal") == before + 1
+        # Later searches for it (a new channel each time) use the connected channel and
+        # don't recreate clientB's.
+        for _ in range(3):
+            assert get_value("mcA:third") == 3
+        assert get_value("gw2:pvtotal") == before + 1
