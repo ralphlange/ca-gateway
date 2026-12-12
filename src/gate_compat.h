@@ -275,6 +275,23 @@ static inline int gate_dbr_to_dbf(int dbr) {
 #ifndef dbr_type_to_DBF
 #  define dbr_type_to_DBF(type) gate_dbr_to_dbf(type)
 #endif
+
+/* Element size of a G_S_DBF_* field type, for the field_size of a dbAddr handed to Base's
+ * dbGetConvertRoutine. The string converters (getStringString & co. in dbConvert.c) copy
+ * field_size characters per element and step by it through arrays: left at 0, every string
+ * value came out empty. */
+static inline short gate_dbf_value_size(int canonical) {
+    switch (canonical) {
+        case G_S_DBF_STRING: return MAX_STRING_SIZE;
+        case G_S_DBF_CHAR:   return 1;
+        case G_S_DBF_SHORT:
+        case G_S_DBF_ENUM:   return 2;
+        case G_S_DBF_LONG:
+        case G_S_DBF_FLOAT:  return 4;
+        case G_S_DBF_DOUBLE: return 8;
+        default:             return 0;
+    }
+}
 extern const unsigned short dbr_size[];
 extern const unsigned short dbr_value_size[];
 extern unsigned short dbDBRnewToDBRold[];

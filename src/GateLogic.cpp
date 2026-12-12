@@ -642,6 +642,7 @@ static long gate_convert_for_putlog(int srcCanonical, const void* srcRaw, long c
     struct dbAddr addr;
     memset(&addr, 0, sizeof(addr));
     addr.field_type = (short)gate_dbf_to_real_dbf(srcCanonical);
+    addr.field_size = gate_dbf_value_size(srcCanonical);
     addr.pfield = (void*)srcRaw;
     addr.no_elements = available;
     convert(&addr, dst, n, available, 0);

@@ -10,6 +10,7 @@
 // the compiler handles any per-platform struct padding correctly.
 #include "gate_compat.h"
 #include "GateFormat.h"
+#include <cvtFast.h>
 #include <cstring>
 
 namespace {
@@ -284,12 +285,30 @@ int gate_format_response(int dbf, int buffer_type, void* pbuffer, long* nRequest
     // gate_dbr_to_dbf()'s own portable canonical numbering either: both indices need Base's
     // real, per-version ordering, via gate_dbf_to_real_dbf() (see gate_compat.h).
     int conv_col = gate_dbr_to_dbf(basic);
+
+    // A float/double requested as a string: a real IOC formats it with the record's precision
+    // (getDoubleString() in dbConvert.c asks the record support's get_precision()). There is no
+    // record support here -- dbGetRset() returns NULL, so Base's converter would always use 6
+    // digits -- but the upstream PREC is in the cached metadata.
+    if (conv_col == G_S_DBF_STRING && (dbf == G_S_DBF_DOUBLE || dbf == G_S_DBF_FLOAT) && meta.valid) {
+        char* dest = (char*)value_dest;
+        for (long i = 0; i < n; ++i, dest += MAX_STRING_SIZE) {
+            if (dbf == G_S_DBF_DOUBLE)
+                cvtDoubleToString(((const epicsFloat64*)rawValue)[i], dest, meta.precision);
+            else
+                cvtFloatToString(((const epicsFloat32*)rawValue)[i], dest, meta.precision);
+        }
+        *nRequest = n;
+        return 0;
+    }
+
     GETCONVERTFUNC convert = dbGetConvertRoutine[gate_dbf_to_real_dbf(dbf)][gate_dbf_to_real_dbf(conv_col)];
     if (!convert) return -1;
 
     struct dbAddr addr;
     memset(&addr, 0, sizeof(addr));
     addr.field_type = (short)gate_dbf_to_real_dbf(dbf);
+    addr.field_size = gate_dbf_value_size(dbf);
     addr.pfield = (void*)rawValue;
     addr.no_elements = count;
     convert(&addr, value_dest, n, count, 0);
