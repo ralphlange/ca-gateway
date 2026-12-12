@@ -7,6 +7,7 @@
  * rsrv's own per-client-thread identity, already set up (unmodified, vendored) by
  * casAttachThreadToClient() in caservertask.c/cast_server.c. */
 #include "server.h"
+#include "special.h" /* SPC_NOMOD */
 
 struct dbBase dummy_dbbase;
 struct dbBase *pdbbase = &dummy_dbbase;
@@ -64,6 +65,9 @@ static void gate_fill_addr(struct dbAddr *paddr, void *gh) {
     paddr->field_type = (short)gate_dbf_to_real_dbf(gate_dbr_to_dbf(ca_type));
     paddr->field_size = dbr_value_size[ca_type];
     paddr->dbr_field_type = paddr->field_type;
+    /* rsrv's rsrvCheckPut() treats SPC_NOMOD as unwritable: no write access for the client,
+     * and a put is refused before asTrapWrite (caPutLog) sees it. */
+    paddr->special = gate_channel_writable(gh) ? 0 : SPC_NOMOD;
 }
 
 /*
@@ -81,11 +85,11 @@ static void gate_fill_addr(struct dbAddr *paddr, void *gh) {
 static void gate_current_client_addrs(unsigned int *local, unsigned short *localPort, unsigned int *peer) {
     struct client *c;
     *local = *peer = 0;
+    *localPort = 0;
     if (!rsrvCurrentClient) return;
     c = (struct client *) epicsThreadPrivateGet(rsrvCurrentClient);
     if (!c) return;
     *peer = c->addr.sin_addr.s_addr;
-    *localPort = 0;
     if (c->iface) {
         *local = c->iface->tcpAddr.ia.sin_addr.s_addr;
         *localPort = ntohs(c->iface->tcpAddr.ia.sin_port);
@@ -94,11 +98,11 @@ static void gate_current_client_addrs(unsigned int *local, unsigned short *local
 
 long dbNameToAddr(const char *pname, struct dbAddr *paddr) {
     unsigned int local, peer;
+    unsigned short localPort;
     void* gh;
     gate_current_client_addrs(&local, &localPort, &peer);
     gh = gate_create_channel_for_client(pname, local, localPort, peer);
     if (!gh) return -1;
-    unsigned short localPort;
     gate_wait_channel_ready(gh);
     gate_fill_addr(paddr, gh);
     return 0;
@@ -106,11 +110,11 @@ long dbNameToAddr(const char *pname, struct dbAddr *paddr) {
 
 struct dbChannel * dbChannel_create(const char *name) {
     unsigned int local, peer;
+    unsigned short localPort;
     void* gh;
     gate_current_client_addrs(&local, &localPort, &peer);
     gh = gate_create_channel_for_client(name, local, localPort, peer);
     if (!gh) return NULL;
-    unsigned short localPort;
     /* Claim first: claiming is what creates the upstream data subscription that
      * gate_wait_channel_ready() waits for. */
     gate_channel_claim(gh);

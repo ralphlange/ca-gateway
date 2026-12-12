@@ -77,6 +77,8 @@ void gate_load_config(const char* filename);
 void gate_load_access(const char* filename);
 void* gate_get_as_member(void* handle);
 int gate_get_asl(void* handle);
+// 0 if downstream clients must not write the channel (statistics PVs, "readOnly").
+int gate_channel_writable(void* handle);
 // Claim path (gateShim.c's dbNameToAddr()/dbChannel_create()): `local`/`peer` as for
 // gate_channel_exists(). Routes are re-evaluated on every claim.
 void* gate_create_channel_for_client(const char* name, unsigned int local, unsigned short localPort,

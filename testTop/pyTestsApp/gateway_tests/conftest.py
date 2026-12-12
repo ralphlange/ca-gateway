@@ -229,6 +229,7 @@ def run_gateway(
     put_log_json_config: int = 1,
     put_log_file: Optional[str] = None,
     extra_commands: Optional[List[str]] = None,
+    read_only: bool = False,
 ) -> Generator[subprocess.Popen, None, None]:
     """
     Starts a gateway process with the provided configuration.
@@ -282,6 +283,9 @@ def run_gateway(
     extra_commands : list of str, optional
         Additional iocsh commands, issued after ``gateLoadConfig`` and before ``gateStart``
         -- e.g. ``gateCreateClient``/``gateAddPV gw ...`` for a second upstream IOC.
+
+    read_only : bool, optional
+        The configuration's top-level "readOnly".
     """
     tmp_files = []
 
@@ -310,6 +314,7 @@ def run_gateway(
         server["statusprefix"] = f"{stats_prefix}:"
     gateway_config = {
         "version": 2,
+        "readOnly": read_only,
         "clients": [
             {
                 "name": "default",

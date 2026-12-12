@@ -475,6 +475,9 @@ void gate_load_config(const char* filename) {
 
             if (!sc.access.empty()) {
                 sc.access = resolve_path(dir, sc.access);
+                std::string acf;
+                if (!gate_read_file(sc.access, acf))
+                    errors.push_back(w + ": can't read access security file '" + sc.access + "'");
                 // asLib is process-wide: one ACF for the whole gateway.
                 if (access.empty()) access = sc.access;
                 else if (access != sc.access)
@@ -525,10 +528,17 @@ void gate_load_config(const char* filename) {
     }
 
     // Access security first, so asLib is active before any server's statistics PVs (or later
-    // channels) register their ASG membership.
+    // channels) register their ASG membership -- and as the last check: asLib has no dry run,
+    // but asInitFile() keeps the previous state when the file doesn't parse. A gateway whose
+    // access security file didn't load must not start serving with everything allowed, so
+    // then nothing at all is applied.
+    if (!access.empty() && !gate_load_access_file(access, err)) {
+        errlogPrintf("gateLoadConfig: %s\n", err.c_str());
+        errlogPrintf("gateLoadConfig: '%s' not loaded (access security file)\n", file.c_str());
+        return;
+    }
     bool ok = true;
     auto fail = [&](const std::string& e) { errlogPrintf("gateLoadConfig: %s\n", e.c_str()); ok = false; };
-    if (!access.empty() && !gate_load_access_file(access, err)) fail(err);
     if (readOnly) gate_set_read_only(true);
     for (const auto& spec : clientSpecs)
         if (!gate_create_client(spec, err)) fail(err);

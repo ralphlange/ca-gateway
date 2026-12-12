@@ -1213,6 +1213,10 @@ static void ca_conn_cb(struct connection_handler_args args) {
     notify_stats_changed();
 }
 
+static bool is_connected(const GateChannel* c) {
+    return c->caChid && ca_state(c->caChid) == cs_conn;
+}
+
 // Cancels upstream subscriptions that have gone unused for g_unsubscribeDelay: a MaskSub with
 // no downstream subscribers left, and the data subscription plus property watcher of a channel
 // no downstream client claims any more. Without this, one client merely looking at a PV once
@@ -1228,9 +1232,12 @@ static void ca_conn_cb(struct connection_handler_args args) {
 // from touching freed memory.
 //
 // It also removes upstream channels that a UDP search created but no claim ever bound (see
-// gate_channel_exists()), once nobody has searched for them for g_unsubscribeDelay: a search
-// for a name the routes allow but no IOC has, or one a client found but never connected to.
-// Such a channel has no views and no subscriptions; it is erased from `channels` under
+// gate_channel_exists()), once nobody has searched for them for g_unsubscribeDelay -- but only
+// connected ones (a client found the name but never connected to it). One still connecting is
+// kept however long that takes: removing it would restart the upstream search on the next
+// downstream search, so with a short delay a slowly connecting PV could never be found. (CA
+// can't tell "still connecting" from "no IOC has this name", so channels for names nobody
+// serves are kept too.) Such a channel has no views and no subscriptions; it is erased from `channels` under
 // channelsMutex (so nothing can find, bind or count it any more) and cleared afterwards
 // without it -- ca_clear_channel() waits for the channel's callbacks in progress, and
 // ca_conn_cb() takes channelsMutex through notify_stats_changed().
@@ -1245,7 +1252,7 @@ static void sweep_idle_subscriptions() {
         for (auto it = channels.begin(); it != channels.end(); ) {
             GateChannel* c = it->second.get();
             if (!c->bound && c->probeRefs == 0 && c->downstreamRefs.load() == 0 &&
-                now - c->lastTouched >= delay) {
+                is_connected(c) && now - c->lastTouched >= delay) {
                 unused.push_back(it->second);
                 it = channels.erase(it);
                 continue;
@@ -1469,10 +1476,6 @@ static void flush_new_channels(const std::vector<std::shared_ptr<GateChannel>>& 
     notify_stats_changed(); // a new channel changes "pvtotal"
 }
 
-static bool is_connected(const GateChannel* c) {
-    return c->caChid && ca_state(c->caChid) == cs_conn;
-}
-
 // The view for (srv, name, chan, asg, asl), created on first use. Caller holds channelsMutex.
 static GateView* get_view_locked(GateServer* srv, const std::string& name,
                                  const std::shared_ptr<GateChannel>& chan, const RouteMatch& m) {
@@ -1673,6 +1676,15 @@ void gate_channel_claim(void* handle) {
 void* gate_get_as_member(void* handle) {
     if (is_stat_handle(handle)) return (void*)((GateStatEntry*)handle)->asMember;
     return (void*)((GateView*)handle)->asMember;
+}
+
+// Whether downstream clients may write a channel: never for statistics PVs, nor with the
+// configuration's "readOnly". gateShim.c marks other channels SPC_NOMOD, which the vendored
+// rsrv's rsrvCheckPut() treats as unwritable: clients are told they have no write access, and
+// a put is refused before rsrv's asTrapWrite hook, so caPutLog never logs it.
+int gate_channel_writable(void* handle) {
+    if (is_stat_handle(handle)) return 0;
+    return !g_readOnly.load();
 }
 
 // The access security level of the route a channel was claimed through (pvlist ALLOW/ALIAS
@@ -2017,6 +2029,7 @@ static bool check_server(const GateServer& srv, const std::vector<const GateServ
                   "': a server on the wildcard interface 0.0.0.0 must be the only server";
             return false;
         }
+        if (effective_port(srv) != effective_port(o)) continue;
         for (unsigned int a : srv.ifaceAddrs) {
             if (std::find(o.ifaceAddrs.begin(), o.ifaceAddrs.end(), a) != o.ifaceAddrs.end()) {
                 err = "server '" + srv.name + "': an interface is already used by server '" + o.name +
@@ -2024,7 +2037,6 @@ static bool check_server(const GateServer& srv, const std::vector<const GateServ
                 return false;
             }
         }
-        if (effective_port(srv) != effective_port(o)) continue;
     }
     return true;
 }
