@@ -2192,16 +2192,17 @@ void* gate_add_event(void* channel, gate_event_callback* cb, void* user_arg, voi
     // immediate-delivery fallback below, which would see that same event's data as lastData.
     // Looking up the MaskSub and registering with it also happen under maskMutex, so the idle
     // sweep can't remove a MaskSub that is just gaining its first subscriber.
-    std::shared_ptr<GateData> data;
-    {
-        std::lock_guard<std::mutex> lock(gchan->maskMutex);
-        auto msub = get_or_create_mask_sub_locked(gchan, select);
-        usub->owner = msub.get();
-        std::lock_guard<std::mutex> lock2(msub->mtx);
-        msub->userSubs.push_back(usub);
-        data = msub->lastData;
-    }
-    if (data) {
+    //
+    // The initial value is queued under msub->mtx too, as ca_event_cb() queues its events:
+    // queued after releasing it, a newer event could get into the client's queue first, and
+    // the client would keep the older value until the next change.
+    std::unique_lock<std::mutex> maskLock(gchan->maskMutex);
+    auto msub = get_or_create_mask_sub_locked(gchan, select);
+    usub->owner = msub.get();
+    std::lock_guard<std::mutex> lock(msub->mtx);
+    maskLock.unlock(); // registered below before the sweep can see msub's subscribers
+    msub->userSubs.push_back(usub);
+    if (std::shared_ptr<GateData> data = msub->lastData) {
         // The initial delivery on subscribe is a real downstream post too.
         g_downstreamRate.record(data->data.size());
         // See ca_event_cb()'s comment: hand data itself over as the "db_field_log" argument.
