@@ -11,6 +11,7 @@
 #include "gate_compat.h"
 #include "GateFormat.h"
 #include <cvtFast.h>
+#include <epicsStdio.h>
 #include <cstring>
 
 namespace {
@@ -297,6 +298,28 @@ int gate_format_response(int dbf, int buffer_type, void* pbuffer, long* nRequest
                 cvtDoubleToString(((const epicsFloat64*)rawValue)[i], dest, meta.precision);
             else
                 cvtFloatToString(((const epicsFloat32*)rawValue)[i], dest, meta.precision);
+        }
+        *nRequest = n;
+        return 0;
+    }
+
+    // An enum requested as a string: Base's converter (getEnumString() in dbConvert.c) asks the
+    // record support for the state string, and there is none here, so it wrote nothing (and
+    // logged an error each time). The upstream state strings are in the cached metadata.
+    // Values without one get what Base's mbbi/bi records give: an empty string up to the
+    // largest possible state, "Illegal Value" beyond.
+    if (conv_col == G_S_DBF_STRING && dbf == G_S_DBF_ENUM) {
+        char* dest = (char*)value_dest;
+        for (long i = 0; i < n; ++i, dest += MAX_STRING_SIZE) {
+            epicsEnum16 v = ((const epicsEnum16*)rawValue)[i];
+            if (!meta.valid)
+                epicsSnprintf(dest, MAX_STRING_SIZE, "%u", (unsigned)v);
+            else if (v < meta.no_str && v < MAX_ENUM_STATES)
+                epicsSnprintf(dest, MAX_STRING_SIZE, "%.*s", (int)MAX_ENUM_STRING_SIZE, meta.strs[v]);
+            else if (v < MAX_ENUM_STATES)
+                dest[0] = '\0';
+            else
+                epicsSnprintf(dest, MAX_STRING_SIZE, "Illegal Value");
         }
         *nRequest = n;
         return 0;

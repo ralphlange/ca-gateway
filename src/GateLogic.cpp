@@ -718,8 +718,8 @@ static void gate_append_scalar(std::string& out, const VALUE& v, int canonical, 
             }
             break;
         }
-        case G_S_DBF_CHAR:
-            snprintf(buf, sizeof(buf), "%d", (int)v.a_int8[idx]); out += buf; break;
+        case G_S_DBF_CHAR: // CA's DBR_CHAR is unsigned
+            snprintf(buf, sizeof(buf), "%d", (int)v.a_uint8[idx]); out += buf; break;
         case G_S_DBF_SHORT:
             snprintf(buf, sizeof(buf), "%d", (int)v.a_int16[idx]); out += buf; break;
         case G_S_DBF_LONG:

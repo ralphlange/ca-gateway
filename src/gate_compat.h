@@ -155,9 +155,12 @@ enum {
  * 7.0. Captured here, before the CA-wire-numbering #undef/#define block below shadows
  * DBF_STRING et al with our own portable 0..6 values, so these still refer to the real,
  * per-version dbFldTypes.h constants.
+ * CA's DBR_CHAR is unsigned (dbr_char_t is epicsUInt8), so it maps to DBF_UCHAR, which Base
+ * also serves as DBR_CHAR: with DBF_CHAR, values above 127 came out negative when converted
+ * to a wider type or a string.
  */
 static const int gate_real_dbf[7] = {
-    DBF_STRING, DBF_SHORT, DBF_FLOAT, DBF_ENUM, DBF_CHAR, DBF_LONG, DBF_DOUBLE
+    DBF_STRING, DBF_SHORT, DBF_FLOAT, DBF_ENUM, DBF_UCHAR, DBF_LONG, DBF_DOUBLE
 };
 static inline int gate_dbf_to_real_dbf(int canonical) {
     switch (canonical) {
