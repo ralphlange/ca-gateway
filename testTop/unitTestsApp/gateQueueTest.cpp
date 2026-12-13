@@ -298,6 +298,8 @@ void testDelivery() {
         testOk(g_delivered[0].pfl != NULL, "payload pointer handed to the callback");
     }
     testOk(depth(q) == 0, "queue drained (got %zu)", depth(q));
+    // The reader counts a delivery after its callback (which woke us) has returned.
+    for (int i = 0; i < 500 && g_qDelivered.load() < 3; i++) epicsThreadSleep(0.01);
     testOk(g_qDelivered.load() == 3, "delivered counter = 3 (got %llu)", g_qDelivered.load());
     testOk(g_qDepth.load() == 0 && g_qBytes.load() == 0, "global depth/bytes back to 0");
 
