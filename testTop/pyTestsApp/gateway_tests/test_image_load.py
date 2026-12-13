@@ -64,7 +64,7 @@ from . import config, conftest
 
 logger = logging.getLogger(__name__)
 
-# Image stream: IMAGE_COUNT waveforms of IMAGE_WIDTH x IMAGE_HEIGHT USHORT pixels, each
+# Image stream: IMAGE_COUNT waveforms of IMAGE_WIDTH x IMAGE_HEIGHT SHORT pixels, each
 # processed (and posting a full-size monitor) every IMAGE_PERIOD seconds, read by SUBSCRIBERS
 # separate client processes through the gateway. All can be overridden from the environment,
 # e.g. to find out how much load a gateway implementation copes with.
@@ -78,6 +78,8 @@ IMAGE_RATE = 1.0 / float(IMAGE_PERIOD)  # Hz
 SUBSCRIBERS = int(os.environ.get("GATEWAY_PERF_SUBSCRIBERS", "3"))
 
 IMAGE_ELEMENTS = IMAGE_WIDTH * IMAGE_HEIGHT
+# SHORT, not USHORT: CA serves USHORT as DBR_LONG, which would double every image on the
+# wire and exceed MAX_ARRAY_BYTES (enforced by Base 3.15's IOC, not by 7.0's).
 IMAGE_BYTES = IMAGE_ELEMENTS * 2
 # Room for one full image plus protocol overhead.
 MAX_ARRAY_BYTES = str(IMAGE_BYTES + 65536)
@@ -107,7 +109,7 @@ record(waveform, "ioc:{name}") {{
   field(DESC, "Large array posted at a fixed rate")
   field(SCAN, "{IMAGE_SCAN}")
   field(NELM, "{IMAGE_ELEMENTS}")
-  field(FTVL, "USHORT")
+  field(FTVL, "SHORT")
 }}
 """
     for name in IMAGE_NAMES
@@ -462,7 +464,7 @@ def format_report(phases: List[Phase], loads: Dict[str, str]) -> str:
     lines = [
         f"Scalar latency in ms ({SAMPLES} samples per operation and phase), "
         f"{GATEWAY_KIND} gateway {config.gateway_executable}",
-        f"Load: {IMAGE_COUNT} x {IMAGE_WIDTH}x{IMAGE_HEIGHT} USHORT images "
+        f"Load: {IMAGE_COUNT} x {IMAGE_WIDTH}x{IMAGE_HEIGHT} SHORT images "
         f"({IMAGE_BYTES / 2**20:.1f} MiB) at {IMAGE_RATE:g} Hz, {SUBSCRIBERS} subscribers",
     ]
     lines += [f"  {key}: {value}" for key, value in loads.items()]
@@ -548,7 +550,7 @@ def test_scalar_performance_under_image_load(monkeypatch, record_property):
 
         # A waveform with no input link keeps its contents, but still posts a full-size
         # monitor every time it's processed: seed each one once, directly on the IOC.
-        frame = (np.arange(IMAGE_ELEMENTS) % 65536).astype(np.uint16)
+        frame = (np.arange(IMAGE_ELEMENTS) % 32768).astype(np.int16)
         for name in IMAGE_NAMES:
             assert epics.caput("ioc:" + name, frame, wait=True, timeout=OP_TIMEOUT) == 1
 
