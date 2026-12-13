@@ -1517,7 +1517,12 @@ void GATE_LIBCA_CALL caStartRepeaterIfNotInstalled(unsigned repeaterPort);
 // moment after the first upstream client was created. So start it now, while nothing changes
 // the environment, and wait until it answers a registration (REPEATER_CONFIRM), which it only
 // does from its main loop, after those reads. A caRepeater process answers as well.
+// Not on Base 3.15: its libca starts no repeater thread where it can spawn processes, and its
+// repeater doesn't read those variables; with no repeater running, the wait just took 5 s.
 static void wait_for_ca_repeater() {
+#if !EPICS_VERSION_AT_LEAST(7,0,0,0)
+    return;
+#endif
     unsigned short port = envGetInetPortConfigParam(&EPICS_CA_REPEATER_PORT,
                                                     (unsigned short)CA_REPEATER_PORT);
     caStartRepeaterIfNotInstalled(port);
