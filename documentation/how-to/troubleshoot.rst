@@ -1,0 +1,87 @@
+Troubleshoot
+============
+
+The gateway ends right after starting
+-------------------------------------
+
+Its standard input was closed:
+the gateway ends when its shell ends.
+Keep standard input open, as described in :doc:`run-as-a-service`.
+
+``gateLoadConfig`` reports errors
+---------------------------------
+
+The file was not loaded at all.
+Each error names the file, and the server, client or pvlist line.
+Fix them all and load the file again.
+
+``servers can't be added after gateStart``:
+servers must be created before ``gateStart``.
+Restart the gateway.
+
+``already exists``:
+a client or server of that name was created before,
+for example by loading the same file twice.
+
+A PV is not found through the gateway
+-------------------------------------
+
+Work through these from the client towards the IOC:
+
+#. **The client doesn't search the gateway.**
+   Check the client's ``EPICS_CA_ADDR_LIST`` and, if the server has its own port, the port in it.
+   ``caget`` of one of the server's statistics PVs tests the path to the gateway without involving any IOC.
+#. **The server's routes hide the name.**
+   ``gateRouteReport <server>`` lists the routes in order.
+   Remember that a matching ``DENY`` always wins,
+   that patterns must match the whole name,
+   and that a name matching no ``ALLOW`` is hidden.
+#. **The gateway can't find the PV upstream.**
+   Check the client's ``addrlist`` and ``serverport`` with ``gateRouteReport``.
+   Try ``caget`` on the gateway host with the same address list:
+
+   .. code-block:: console
+
+      $ EPICS_CA_ADDR_LIST=10.0.255.255 EPICS_CA_AUTO_ADDR_LIST=NO caget <name>
+
+   For an ``ALIAS``, try the target name.
+#. **The firewall** of the gateway host blocks searches, replies or connections;
+   see :doc:`connect-two-networks`.
+
+The first search for a name usually goes unanswered:
+it starts the gateway's own search,
+and the client's next search finds the PV.
+This takes a fraction of a second and is normal.
+
+A write is refused
+------------------
+
+* ``"readOnly": true`` in the configuration makes every PV read-only.
+* The access security file:
+  check the group of the route (``gateRouteReport``) and the rules of that group.
+  User and host names are those the client reports, and are case sensitive.
+* The IOC's own access security applies to the gateway's user and host, not the client's.
+
+Clients report the same PV on two servers
+-----------------------------------------
+
+The client finds the PV both through the gateway and directly,
+or through two gateways.
+See :doc:`prevent-loops`, and :ref:`the clients section <how-to-two-networks-clients>` of connecting two networks.
+
+A client gets updates late or misses some
+------------------------------------------
+
+Look at ``queueDepth`` and ``queueDropped``, and run ``gateQueueReport 1``.
+If one client's queue is full, that client (or its network) is too slow for its subscriptions;
+the other clients are not affected.
+See :doc:`handle-large-arrays`.
+
+The gateway can't use its port
+------------------------------
+
+``gateStart`` reports an error for an interface whose port is taken,
+and skips it.
+Another gateway or a soft IOC on the same host may use the address and port.
+A server without its own ``serverport`` instead moves its TCP port to a random one, as an IOC does.
+Clients still find it, because the reply to their search names the port.

@@ -1,0 +1,124 @@
+Migrate from the classic Gateway
+================================
+
+This guide converts a |v2| setup (command line options, ``GATEWAY.pvlist``, ``GATEWAY.access``)
+to this gateway.
+The complete list of options and their equivalents is in :doc:`../reference/v2-comparison`.
+
+Start from the command line
+---------------------------
+
+Take a typical |v2| command line:
+
+.. code-block:: console
+
+   $ gateway -sip 192.168.10.5 -cip "10.0.255.255" -pvlist GATEWAY.pvlist \
+       -access GATEWAY.access -putlog gateway.putlog -prefix gw:office -ro -server
+
+Each option becomes a key of the configuration file:
+
+.. code-block:: json
+
+   {
+       "version": 2,
+       "readOnly": true,
+       "clients": [
+           { "name": "ioc", "addrlist": "10.0.255.255", "autoaddrlist": false }
+       ],
+       "servers": [
+           {
+               "name": "office",
+               "clients": ["ioc"],
+               "interface": ["192.168.10.5"],
+               "statusprefix": "gw:office:",
+               "access": "GATEWAY.access",
+               "pvlist": "GATEWAY.pvlist"
+           }
+       ]
+   }
+
+* ``-cip`` becomes the client's ``addrlist``, with ``autoaddrlist`` off (as ``-cip`` did).
+* ``-sip`` becomes the server's ``interface``, ``-sport`` its ``serverport``.
+* ``-prefix`` becomes ``statusprefix``, *with* the ``:`` the |v2| added.
+* ``-ro`` becomes ``readOnly``.
+
+The rest goes into the startup script:
+
+.. code-block:: text
+
+   gateLoadConfig office.json
+   gateLoadPutLogFile gateway.putlog
+   gateStart
+
+``-server`` is replaced by a service manager, see :doc:`run-as-a-service`.
+``-log`` is replaced by redirecting the output, or by the journal.
+
+The timeouts ``-dead_timeout``, ``-inactive_timeout``, ``-disconnect_timeout`` and ``-reconnect_inhibit`` have the same defaults as in the |v2|.
+If you changed them, set them with the matching commands
+(``gateSetDeadTimeout``, ``gateSetInactiveTimeout``, ``gateSetDisconnectTimeout``, ``gateSetReconnectInhibit``)
+in the startup script.
+
+Options with no equivalent, such as ``-connect_timeout``, ``-mask`` and ``-no_cache``, can be dropped;
+:doc:`../reference/v2-comparison` says why.
+
+Convert the pvlist
+------------------
+
+Most pvlist files work unchanged.
+Check for these differences:
+
+Regular expressions
+   If your |v2| was built without ``USE_PCRE`` (the default),
+   its patterns are GNU basic regular expressions.
+   Replace ``\(`` and ``\)`` with ``(`` and ``)``.
+   Other differences between the flavours rarely matter in PV name patterns,
+   but check patterns with ``+``, ``?``, ``|`` and ``{}``,
+   which are literal characters in basic regular expressions.
+
+``EVALUATION ORDER DENY, ALLOW``
+   Not supported:
+   a matching ``DENY`` always wins here.
+   Remove ``DENY`` lines that you relied on being overridden,
+   or make their patterns narrower.
+
+Capture groups in ``ALLOW`` lines
+   Not allowed.
+   Use non-capturing groups, ``(?:...)``.
+
+Comments after a rule
+   Not supported:
+   move them to a line of their own.
+
+Default access security level
+   The |v2| gave PVs without an explicit level the level 1, this gateway gives them 0.
+   This matters only if your access file has rules with level 0
+   (``RULE(0, ...)``):
+   these now apply to those PVs too.
+   Add the level ``1`` explicitly to the pvlist lines where that is wrong.
+
+Load the file with ``gateLoadConfig``:
+any line it can't use is reported with its line number,
+and nothing is loaded until all are fixed.
+
+The access security file
+------------------------
+
+It works unchanged.
+If it used ``TRAPWRITE`` for the ``-putlog`` file, that works the same with ``gateLoadPutLogFile``.
+
+Statistics and control PVs
+--------------------------
+
+The count PVs (``vctotal``, ``pvtotal``, ``connected``, ``active``, ``inactive``) keep their names and meanings.
+Others are renamed or gone;
+see :doc:`../reference/statistics-pvs`.
+Update displays and archiver configurations accordingly.
+
+The control PVs (``commandFlag``, ``report1Flag`` … ``newAsFlag``, ``quitFlag``) don't exist.
+Use the gateway's shell commands, or restart the service.
+
+Clients
+-------
+
+Clients need no change,
+as long as the gateway keeps the address and port of the |v2|.

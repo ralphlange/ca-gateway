@@ -1,0 +1,65 @@
+# Sphinx configuration for the CA Gateway documentation.
+#
+# Build HTML:  make html      (output in build/html)
+# Build PDF:   make latexpdf  (output in build/latex, needs a TeX distribution with latexmk)
+
+import importlib.util
+
+project = "EPICS Channel Access Gateway"
+author = "EPICS Collaboration"
+copyright = "EPICS Collaboration; see LICENSE"
+# The rsrv-based gateway has no release yet.
+version = "development"
+release = "development"
+
+extensions = [
+    "sphinx.ext.todo",
+    "sphinx.ext.intersphinx",
+]
+
+exclude_patterns = ["build", "Thumbs.db", ".DS_Store"]
+
+# Every page starts with these substitutions available.
+rst_prolog = """
+.. |gw| replace:: CA Gateway
+.. |v2| replace:: classic Gateway
+"""
+
+primary_domain = None
+highlight_language = "none"
+todo_include_todos = True
+
+# Fail the build on broken references when run with -n (see Makefile's "check" target).
+nitpicky = False
+
+intersphinx_mapping = {}
+
+# --- HTML ---------------------------------------------------------------------------------
+# Furo (pip install -r requirements.txt); falls back to Sphinx's built-in default theme,
+# so a bare Sphinx installation still builds the site.
+if importlib.util.find_spec("furo"):
+    html_theme = "furo"
+    html_theme_options = {
+        "navigation_with_keys": True,
+    }
+    pygments_style = "sphinx"
+    pygments_dark_style = "monokai"
+else:
+    html_theme = "alabaster"
+    html_theme_options = {"fixed_sidebar": True, "page_width": "1100px"}
+html_title = "CA Gateway documentation"
+html_show_sourcelink = False
+
+# --- LaTeX / PDF --------------------------------------------------------------------------
+latex_engine = "pdflatex"
+latex_documents = [
+    ("index", "ca-gateway.tex", "EPICS Channel Access Gateway", author, "manual"),
+]
+latex_elements = {
+    "papersize": "a4paper",
+    "pointsize": "10pt",
+    # Long command lines and JSON samples: allow breaks in verbatim text.
+    "sphinxsetup": "verbatimwrapslines=true, verbatimforcewraps=true",
+}
+latex_show_urls = "footnote"
+latex_show_pagerefs = True

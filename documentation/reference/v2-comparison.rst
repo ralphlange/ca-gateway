@@ -1,0 +1,134 @@
+.. _ref-v2:
+
+Comparison with the classic Gateway
+===================================
+
+This page lists how the options and features of the |v2| (versions 1 and 2, based on the Portable Channel Access Server)
+map to this gateway.
+For a step-by-step conversion, see :doc:`../how-to/migrate-from-v2`.
+
+Command line options
+--------------------
+
+This gateway has no command line options.
+Everything is configured in the configuration file or with shell commands.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - |v2| option
+     - Equivalent
+   * - ``-pvlist <file>``
+     - Server ``pvlist``, or ``gateLoadPVList``.
+       See :ref:`ref-pvlist-v2` for the differences in the file format.
+   * - ``-access <file>``
+     - Server ``access``, or ``gateLoadAccess``.
+   * - ``-putlog <file>``
+     - ``gateLoadPutLogFile``.
+   * - ``-caputlog <addr>``, ``-caputlogjson <addr>``
+     - ``gateLoadPutLogText``, ``gateLoadPutLogJson``.
+   * - ``-sip <addresses>``
+     - Server ``interface``.
+   * - ``-sport <port>``
+     - Server ``serverport``.
+   * - ``-signore <addresses>``
+     - Server ``ignoreaddr``.
+   * - ``-cip <addresses>``
+     - Client ``addrlist``, with ``"autoaddrlist": false``.
+   * - ``-cport <port>``
+     - Client ``serverport``.
+       Unlike ``-cport``, it doesn't change the server's port.
+   * - ``-prefix <prefix>``
+     - Server ``statusprefix``.
+       Include the separator:
+       ``-prefix gw`` becomes ``"statusprefix": "gw:"``.
+   * - ``-ro``
+     - ``"readOnly": true``.
+   * - ``-dead_timeout <s>``
+     - ``gateSetDeadTimeout``.
+   * - ``-inactive_timeout <s>``
+     - ``gateSetInactiveTimeout``.
+   * - ``-disconnect_timeout <s>``
+     - ``gateSetDisconnectTimeout``.
+   * - ``-reconnect_inhibit <s>``
+     - ``gateSetReconnectInhibit``.
+   * - ``-connect_timeout <s>``
+     - None.
+       A search is answered as soon as the PV connects.
+   * - ``-mask <mask>``, ``-archive``
+     - None needed:
+       each client's own event mask is honoured.
+   * - ``-no_cache``
+     - None.
+       Gets are answered from the gateway's subscription, which is kept up to date.
+   * - ``-command <file>``, ``-report <file>``
+     - Shell commands (``gateRouteReport``, ``gateQueueReport``, ``casr``).
+   * - ``-log <file>``
+     - Redirect standard output and error, or use the journal.
+   * - ``-server``
+     - A service manager such as ``systemd``.
+       See :doc:`../how-to/run-as-a-service`.
+   * - ``-home <dir>``
+     - The working directory;
+       configuration paths are relative to the configuration file.
+   * - ``-uid``, ``-gid``
+     - The service manager.
+   * - ``-debug <n>``
+     - None.
+   * - ``-no_scripts``
+     - None:
+       the gateway writes no helper scripts.
+
+Features
+--------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 35 35
+
+   * - Feature
+     - |v2|
+     - This gateway
+   * - Channel Access server
+     - Portable Channel Access Server (PCAS)
+     - EPICS Base's IOC server (``rsrv``)
+   * - Network interfaces
+     - One set of interfaces and one port
+     - Several servers, each with its own interfaces, port, clients, routes and statistics
+   * - Upstream networks
+     - One client address list
+     - Several clients, each with its own address list and port
+   * - PV name patterns
+     - GNU basic regular expressions, or PCRE (build option)
+     - PCRE2
+   * - Evaluation order
+     - ``ALLOW, DENY`` or ``DENY, ALLOW``
+     - ``ALLOW, DENY`` only
+   * - Aliases
+     - Yes
+     - Yes
+   * - Access security (ACF)
+     - Yes
+     - Yes, one file for the whole gateway
+   * - Changing routes at run time
+     - Re-read the pvlist (``newAsFlag``)
+     - Add and remove routes with commands
+   * - Put logging
+     - Local file; caPutLog text and JSON
+     - The same three
+   * - Statistics PVs
+     - Yes
+     - Yes, partly different;
+       see :doc:`statistics-pvs`
+   * - Control PVs (``commandFlag`` …)
+     - Yes
+     - No;
+       use the shell
+   * - Restarting after a crash
+     - ``-server`` mode
+     - A service manager
+   * - Updates to clients
+     - Sent by the server's main loop
+     - A queue and a sending thread for each client;
+       see :doc:`../explanation/event-delivery`

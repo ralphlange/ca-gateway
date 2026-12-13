@@ -1,0 +1,58 @@
+How updates reach the clients
+=============================
+
+When an IOC sends the gateway an update,
+the gateway passes it on to every client monitoring the PV.
+How it does that decides what happens when one of those clients is slow.
+
+The problem
+-----------
+
+Sending data to a client over TCP blocks when the client doesn't read it:
+the operating system's send buffer fills up, and the sender waits.
+The Channel Access client library receives all updates from one IOC in one thread,
+and calls the gateway from that thread.
+If the gateway sent the update to its clients right there,
+one client that stopped reading
+(a hung display, a laptop on a bad wireless network)
+would stop that thread,
+and with it all updates from that IOC, to every client of the gateway.
+
+An IOC avoids this problem with an event queue and a sending thread for each client.
+The gateway does the same.
+
+Queues
+------
+
+Each client of the gateway has a queue,
+and a thread that takes updates from the queue and sends them.
+The thread receiving from the IOC only puts the update into the queues of the interested clients,
+which never blocks.
+A slow client then only delays itself.
+
+An update sent to many clients is stored once,
+and shared by all the queues it is in.
+
+Limits
+------
+
+A client that never catches up would make its queue grow without limit.
+So each queue has limits,
+by number of updates (2000 by default) and by the size of their data (16 MiB by default).
+When a limit is reached, the gateway drops updates:
+by default the oldest ones in the queue,
+so that the client still gets the most recent values once it catches up.
+The alternative policy drops the new update instead,
+keeping the older ones.
+``gateSetQueueLimits`` sets both limits and the policy.
+
+Dropped updates are counted in the ``queueDropped`` statistics PV.
+
+Pausing
+-------
+
+A Channel Access client can ask its server to pause sending updates for a while
+(clients do this when they fall behind themselves).
+The gateway then holds the client's queue,
+which keeps filling up to its limits,
+and resumes sending when the client asks for it.
