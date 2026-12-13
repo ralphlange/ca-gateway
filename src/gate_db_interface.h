@@ -28,6 +28,9 @@ int gate_put(void* channel, int src_type, const void* psrc, long no_elements);
 typedef void (gate_put_notify_callback)(void* user_arg, int status);
 void gate_put_notify(void* channel, int src_type, const void* psrc, long no_elements,
                       gate_put_notify_callback* cb, void* user_arg);
+// Once this returns, the callback of the gate_put_notify() with this user_arg won't be
+// called (waits for one already running). Used by gateShim.c's dbNotifyCancel().
+void gate_put_notify_cancel(void* user_arg);
 // Bridges a real struct dbChannel* (as seen by rsrv's write_notify_action, camessage.c)
 // to the gate_put_notify() call above; defined in gateShim.c alongside dbChannel_put().
 struct dbChannel;

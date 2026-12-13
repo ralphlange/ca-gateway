@@ -176,6 +176,15 @@ void dbChannel_put_notify(struct dbChannel *chan, int buffer_type, const void *p
 }
 
 /*
+ * rsrv calls the real dbNotifyCancel() before freeing a busy put-notify (client going away,
+ * or a new put while one is pending). Base's needs a record and dbProcessNotify()'s state;
+ * here, the put-notify is gate_put_notify()'s, keyed by the processNotify (user_arg above).
+ */
+void dbNotifyCancel(processNotify *ppn) {
+    gate_put_notify_cancel(ppn);
+}
+
+/*
  * A real dbEventCtx runs a background "event task" thread that drains queued work
  * (single-event callbacks, and the "extra labor" queue used for e.g. put-notify
  * completion replies -- see rsrv_extra_labor() in camessage.c) without blocking the

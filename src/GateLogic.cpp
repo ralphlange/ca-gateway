@@ -5,6 +5,7 @@
 #include "GateConfig.h"
 #include <string>
 #include <map>
+#include <unordered_map>
 #include <vector>
 #include <memory>
 #include <mutex>
@@ -1842,7 +1843,17 @@ int gate_put(void* channel, int src_type, const void* psrc, long no_elements) {
 struct PutNotifyCtx {
     gate_put_notify_callback* cb;
     void* user_arg;
+    bool cancelled = false; // gate_put_notify_cancel() detached it: don't call cb
 };
+
+// Pending upstream put-notifies by user_arg (rsrv's processNotify), and the user_args whose
+// callback is running. rsrv frees a processNotify after dbNotifyCancel() (a client going
+// away, or a new put while one is pending), but the upstream completion may still arrive
+// later: it must then neither call cb nor touch user_arg (V2 gateway issue #71).
+static std::mutex g_putNotifyMutex;
+static std::condition_variable g_putNotifyCv;
+static std::unordered_map<void*, PutNotifyCtx*> g_putNotifyPending;
+static std::multiset<void*> g_putNotifyActive;
 
 // Runs on the upstream client's own libca callback-dispatch thread (a per-CA-context
 // thread, separate from whatever rsrv server thread called gate_put_notify below) --
@@ -1850,7 +1861,20 @@ struct PutNotifyCtx {
 // ca_array_put_callback()'s request was queued.
 static void ca_put_notify_cb(struct event_handler_args args) {
     std::unique_ptr<PutNotifyCtx> ctx((PutNotifyCtx*)args.usr);
+    {
+        std::lock_guard<std::mutex> lock(g_putNotifyMutex);
+        if (ctx->cancelled) return;
+        auto it = g_putNotifyPending.find(ctx->user_arg);
+        if (it != g_putNotifyPending.end() && it->second == ctx.get())
+            g_putNotifyPending.erase(it);
+        g_putNotifyActive.insert(ctx->user_arg);
+    }
     ctx->cb(ctx->user_arg, args.status == ECA_NORMAL ? 0 : -1);
+    {
+        std::lock_guard<std::mutex> lock(g_putNotifyMutex);
+        g_putNotifyActive.erase(g_putNotifyActive.find(ctx->user_arg));
+    }
+    g_putNotifyCv.notify_all();
 }
 
 // Asynchronous put-with-completion-notification: forwards to the upstream IOC via
@@ -1865,13 +1889,37 @@ void gate_put_notify(void* channel, int src_type, const void* psrc, long no_elem
     GateChannel* gchan = ((GateView*)channel)->chan.get();
     CaContextGuard guard(gchan->caCtx);
     auto* ctx = new PutNotifyCtx{cb, user_arg};
+    {
+        std::lock_guard<std::mutex> lock(g_putNotifyMutex);
+        g_putNotifyPending[user_arg] = ctx;
+    }
     int rc = ca_array_put_callback(src_type, no_elements, gchan->caChid, psrc, ca_put_notify_cb, ctx);
     if (rc != ECA_NORMAL) {
+        {
+            std::lock_guard<std::mutex> lock(g_putNotifyMutex);
+            auto it = g_putNotifyPending.find(user_arg);
+            if (it != g_putNotifyPending.end() && it->second == ctx)
+                g_putNotifyPending.erase(it);
+        }
         delete ctx;
         cb(user_arg, -1);
         return;
     }
     ca_flush_io();
+}
+
+// dbNotifyCancel() for a put-notify started by gate_put_notify(): once this returns, its
+// callback won't be called. A pending one is detached (libca still calls back, then only
+// frees the context); one already running is waited for, as Base's dbNotifyCancel() does.
+// Must not be called with a lock the callback takes; rsrv calls it with none held.
+void gate_put_notify_cancel(void* user_arg) {
+    std::unique_lock<std::mutex> lock(g_putNotifyMutex);
+    auto it = g_putNotifyPending.find(user_arg);
+    if (it != g_putNotifyPending.end()) {
+        it->second->cancelled = true;
+        g_putNotifyPending.erase(it);
+    }
+    g_putNotifyCv.wait(lock, [user_arg] { return g_putNotifyActive.count(user_arg) == 0; });
 }
 
 void* gate_add_event(void* channel, gate_event_callback* cb, void* user_arg, void* real_dbchan,
