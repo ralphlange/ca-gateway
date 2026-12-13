@@ -87,6 +87,13 @@ in whatever format they ask for:
 a client asking for ``DBR_CTRL_DOUBLE`` gets the units and limits of the cached properties
 together with the cached value.
 
+Two request types are not answered:
+``DBR_STSACK_STRING``, which carries a PV's alarm acknowledgement state,
+and ``DBR_CLASS_NAME``, its record type.
+The cache has neither.
+So an alarm handler such as ALH can't show acknowledgement state through the gateway,
+as through the |v2|.
+
 The cache is always up to date,
 because the gateway keeps its subscription while any client uses the PV.
 That's why the |v2|'s ``-no_cache`` option isn't needed:

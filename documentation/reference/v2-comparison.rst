@@ -129,6 +129,11 @@ Features
    * - Restarting after a crash
      - ``-server`` mode
      - procServ
+   * - Alarm acknowledgement state
+       (``DBR_STSACK_STRING``, ``DBR_CLASS_NAME``)
+     - Not served
+     - Not served;
+       see :doc:`../explanation/architecture`
    * - Updates to clients
      - Sent by the server's main loop
      - A queue and a sending thread for each client;
