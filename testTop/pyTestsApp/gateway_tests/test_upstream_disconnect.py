@@ -28,6 +28,7 @@ import pytest
 from . import config, conftest
 
 IOC_PORT = config.default_ioc_port + 20
+# Where the other tests' gateways send their beacons (nothing listens there).
 BEACON_PORT = config.default_gateway_port + 20
 
 IOC_DB = """
@@ -67,7 +68,7 @@ class Ioc:
 
 
 @contextlib.contextmanager
-def disconnect_env(*gateway_commands: str) -> Generator[Ioc, None, None]:
+def disconnect_env(*gateway_commands: str, beacon_port: int = BEACON_PORT) -> Generator[Ioc, None, None]:
     """The test's IOC (running) and a gateway serving everything from it."""
     ioc = Ioc(IOC_DB, IOC_PORT)
     ioc.start()
@@ -78,7 +79,7 @@ def disconnect_env(*gateway_commands: str) -> Generator[Ioc, None, None]:
                 pvlist="",
                 ioc_port=IOC_PORT,
                 extra_commands=list(gateway_commands),
-                beacon_addrlist=f"127.0.0.1:{BEACON_PORT}",
+                beacon_addrlist=f"127.0.0.1:{beacon_port}",
             ),
             conftest.gateway_channel_access_env(),
         ):
@@ -217,11 +218,12 @@ def test_disconnected_channels_are_removed():
 
 
 class BeaconListener:
-    """Records the arrival times of the gateway's beacons on BEACON_PORT."""
+    """Records the arrival times of the gateway's beacons, on a free port (``port``)."""
 
     def __init__(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("127.0.0.1", BEACON_PORT))
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
         self.sock.settimeout(0.2)
         self.times: List[float] = []
         self.lock = threading.Lock()
@@ -289,7 +291,7 @@ def test_reconnect_generates_beacon_anomaly(monkeypatch: pytest.MonkeyPatch):
     inhibit = 30.0
     listener = BeaconListener()
     try:
-        with disconnect_env(f"gateSetReconnectInhibit {inhibit}") as ioc:
+        with disconnect_env(f"gateSetReconnectInhibit {inhibit}", beacon_port=listener.port) as ioc:
             pv = epics.PV("dc:val")
             assert pv.wait_for_connection(timeout=10.0)
             listener.wait_until_quiet()
