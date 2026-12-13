@@ -105,6 +105,10 @@ typedef struct client {
   char                  *sssb; // scalar string scratch buffer
   /* GATEWAY PATCH: the interface this client came in through (set before its thread runs) */
   struct rsrv_iface_config *iface;
+  /* GATEWAY PATCH: channels to disconnect, or zombies to reclaim, by rsrv_gate_client_work()
+   * on this client's thread (camessage.c). Guarded by chanListLock; camsgtask() reads it
+   * without, as a hint. */
+  int gateWork;
 } client;
 
 /* Channel state shows which struct client list a
@@ -143,6 +147,11 @@ struct channel_in_use {
     struct dbChannel *dbch;
     ASCLIENTPVT asClientPVT;
     enum rsrvChanState state;
+    /* GATEWAY PATCH: server-side disconnect, see rsrv_gate_disconnect_channels() (camessage.c).
+     * Guarded by client::chanListLock. */
+    char gateDisconnect;            /* requested, not yet done */
+    char gateZombie;                /* done: the client was told, reclaimed after a grace time */
+    epicsTimeStamp gateZombieSince;
 };
 
 /*
@@ -255,6 +264,8 @@ int rsrvCheckPut ( const struct channel_in_use *pciu );
 int rsrv_version_reply ( struct client *client );
 void rsrvFreePutNotify ( struct client *pClient,
                         struct rsrv_put_notify *pNotify );
+/* GATEWAY PATCH: see camessage.c */
+void rsrv_gate_client_work ( struct client *client );
 void initializePutNotifyFreeList (void);
 unsigned rsrvSizeOfPutNotify ( struct rsrv_put_notify *pNotify );
 

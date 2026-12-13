@@ -131,6 +131,24 @@ static const iocshFuncDef dtDef = GATE_IOCSH_FUNCDEF("gateSetDeadTimeout", 1, dt
     "Remove unclaimed upstream channels that haven't connected after this long (default 120 s; 0: never)");
 static void dtCall(const iocshArgBuf *a) { gate_set_dead_timeout_cmd(a[0].dval); }
 
+static const iocshArg itA0 = { "seconds", iocshArgDouble };
+static const iocshArg * const itAs[] = { &itA0 };
+static const iocshFuncDef itDef = GATE_IOCSH_FUNCDEF("gateSetInactiveTimeout", 1, itAs,
+    "Remove connected upstream channels no client has used for this long (default 7200 s; 0: never)");
+static void itCall(const iocshArgBuf *a) { gate_set_inactive_timeout_cmd(a[0].dval); }
+
+static const iocshArg xtA0 = { "seconds", iocshArgDouble };
+static const iocshArg * const xtAs[] = { &xtA0 };
+static const iocshFuncDef xtDef = GATE_IOCSH_FUNCDEF("gateSetDisconnectTimeout", 1, xtAs,
+    "Remove disconnected upstream channels no client uses after this long (default 7200 s; 0: never)");
+static void xtCall(const iocshArgBuf *a) { gate_set_disconnect_timeout_cmd(a[0].dval); }
+
+static const iocshArg riA0 = { "seconds", iocshArgDouble };
+static const iocshArg * const riAs[] = { &riA0 };
+static const iocshFuncDef riDef = GATE_IOCSH_FUNCDEF("gateSetReconnectInhibit", 1, riAs,
+    "Minimum time between beacon anomalies for reconnected upstream channels (default 300 s; 0: none)");
+static void riCall(const iocshArgBuf *a) { gate_set_reconnect_inhibit_cmd(a[0].dval); }
+
 void gateIocRegister(void) {
     iocshRegister(&clDef, clCall);
     iocshRegister(&svDef, svCall);
@@ -150,6 +168,9 @@ void gateIocRegister(void) {
     iocshRegister(&qrDef, qrCall);
     iocshRegister(&udDef, udCall);
     iocshRegister(&dtDef, dtCall);
+    iocshRegister(&itDef, itCall);
+    iocshRegister(&xtDef, xtCall);
+    iocshRegister(&riDef, riCall);
 }
 }
 

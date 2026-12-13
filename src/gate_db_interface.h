@@ -50,6 +50,13 @@ void gate_cancel_event(void* event_id);
 void gate_set_unsubscribe_delay_cmd(double seconds);
 // How long an unclaimed upstream channel may stay unconnected before removal (gateSetDeadTimeout; 0 = never).
 void gate_set_dead_timeout_cmd(double seconds);
+// How long a connected upstream channel no downstream client claims is kept (gateSetInactiveTimeout; 0 = never).
+void gate_set_inactive_timeout_cmd(double seconds);
+// How long an unclaimed upstream channel that was connected and disconnected is kept
+// (gateSetDisconnectTimeout; 0 = never). Its reconnection triggers a downstream beacon anomaly.
+void gate_set_disconnect_timeout_cmd(double seconds);
+// Minimum time between two downstream beacon anomalies (gateSetReconnectInhibit; 0 = none).
+void gate_set_reconnect_inhibit_cmd(double seconds);
 // --- Per-downstream-client delivery queue, one per rsrv client event context (client->evuser).
 // Decouples upstream CA callbacks from blocking writes to one client's socket, so a client that
 // stops draining can't stall its whole upstream circuit -- see GateLogic.cpp's GateClientQueue.
@@ -101,6 +108,18 @@ void gate_channel_claim(void* handle);
 // (asTrapWriteMessage::serverSpecific, see GateLogic.cpp's caPutLog trap-write listener);
 // implemented in gateShim.c, which alone knows the dbChannelGate layout.
 void* gate_handle_from_dbchannel(struct dbChannel* chan);
+// dbNameToAddr() takes no claim: releases what gate_create_channel_for_client() reserved for one.
+void gate_cancel_claim(void* handle);
+// Whether `handle` (a gate_create_channel_for_client() handle) is bound to the upstream channel
+// `upstream` (a GateChannel*). For gateShim.c's gate_dbchannel_on_upstream().
+int gate_handle_on_upstream(void* handle, void* upstream);
+// gateShim.c: rsrv_gate_disconnect_channels() predicate, `upstream` a GateChannel*.
+int gate_dbchannel_on_upstream(struct dbChannel* chan, void* upstream);
+// GATEWAY PATCHes in the vendored rsrv: disconnect the downstream channels `match` selects
+// (camessage.c; any thread, done by each client's own thread), and restart the fast beacon
+// sequence so clients search for their disconnected channels at once (online_notify.c).
+void rsrv_gate_disconnect_channels(int (*match)(struct dbChannel*, void*), void* arg);
+void rsrv_gate_beacon_anomaly(void);
 // Configures caPutLog network put-logging (see GateLogic.cpp for the full design comment on
 // why this bypasses caPutLogAsInit()/the caPutLog module's own convenience entry points).
 // config: -1 (none/disable) / 0 (on-change) / 1 (log all) / 2 (log all, no same-PV filtering) --

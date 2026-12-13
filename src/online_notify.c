@@ -35,6 +35,21 @@
 #include "taskwd.h"
 
 #include "server.h"
+#include "gate_db_interface.h" /* GATEWAY PATCH: rsrv_gate_beacon_anomaly() */
+
+/*
+ * GATEWAY PATCH: rsrv_gate_beacon_anomaly() restarts the fast initial beacon sequence, as for
+ * a server that just started. Clients take beacons arriving much faster than before for a
+ * server (re)appearing ("beacon anomaly") and search for their disconnected channels at once.
+ * The gateway uses it when upstream channels come back (and rate-limits it itself).
+ */
+static epicsEventId gateBeaconAnomaly;
+
+void rsrv_gate_beacon_anomaly(void)
+{
+    if (gateBeaconAnomaly)
+        epicsEventSignal(gateBeaconAnomaly);
+}
 
 /*
  *  RSRV_ONLINE_NOTIFY_TASK
@@ -92,6 +107,8 @@ void rsrv_online_notify_task(void *pParm)
     /* beaconAddrList should not change after rsrv_init(), which then starts this thread */
     lastError = callocMustSucceed(ellCount(&beaconAddrList), sizeof(*lastError), "rsrv_online_notify_task lastError");
 
+    gateBeaconAnomaly = epicsEventMustCreate(epicsEventEmpty); /* GATEWAY PATCH */
+
     epicsEventSignal(beacon_startStopEvent);
 
     while (TRUE) {
@@ -134,8 +151,11 @@ void rsrv_online_notify_task(void *pParm)
             }
         }
 
-        epicsThreadSleep(delay);
-        if (delay<maxdelay) {
+        /* GATEWAY PATCH: was epicsThreadSleep(delay) */
+        if (epicsEventWaitWithTimeout(gateBeaconAnomaly, delay) == epicsEventWaitOK) {
+            delay = 0.02;
+        }
+        else if (delay<maxdelay) {
             delay *= 2.0;
             if (delay>maxdelay) {
                 delay = maxdelay;

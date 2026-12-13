@@ -45,10 +45,27 @@ void camsgtask ( void *pParm )
 
     casAttachThreadToClient ( client );
 
+#ifndef _WIN32
+    /* GATEWAY PATCH: wake up at least once a second for rsrv_gate_client_work(). (On Windows,
+     * SO_RCVTIMEO reports WSAETIMEDOUT, i.e. a lost connection below; there the work waits
+     * for the client's next message, at worst its echo request.) */
+    {
+        struct timeval tmo;
+        tmo.tv_sec = 1;
+        tmo.tv_usec = 0;
+        setsockopt ( client->sock, SOL_SOCKET, SO_RCVTIMEO, (char *) &tmo, sizeof ( tmo ) );
+    }
+#endif
+
     while (castcp_ctl == ctlRun && !client->disconnect) {
         osiSockIoctl_t check_nchars;
         long nchars;
         int status;
+
+        /* GATEWAY PATCH: between requests, the only safe place to change a channel */
+        if ( client->gateWork ) {
+            rsrv_gate_client_work ( client );
+        }
 
         /*
          * allow message to batch up if more are coming
@@ -86,6 +103,13 @@ void camsgtask ( void *pParm )
             if ( anerrno == SOCK_EINTR ) {
                 continue;
             }
+
+#ifndef _WIN32
+            /* GATEWAY PATCH: SO_RCVTIMEO expired, see above */
+            if ( anerrno == EAGAIN || anerrno == EWOULDBLOCK ) {
+                continue;
+            }
+#endif
 
             if ( anerrno == SOCK_ENOBUFS ) {
                 errlogPrintf (

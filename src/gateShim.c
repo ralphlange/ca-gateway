@@ -105,6 +105,7 @@ long dbNameToAddr(const char *pname, struct dbAddr *paddr) {
     if (!gh) return -1;
     gate_wait_channel_ready(gh);
     gate_fill_addr(paddr, gh);
+    gate_cancel_claim(gh); /* a dbAddr holds no claim (and rsrv doesn't use this) */
     return 0;
 }
 
@@ -147,6 +148,12 @@ void dbChannelShow(dbChannel *chan, int level, unsigned short indent) {}
 void* gate_handle_from_dbchannel(struct dbChannel *chan) {
     struct dbChannelGate *gchan = (struct dbChannelGate *)((char*)chan - offsetof(struct dbChannelGate, chan));
     return gchan->gateHandle;
+}
+
+/* rsrv_gate_disconnect_channels() predicate (under rsrv's locks: takes none of the gateway's). */
+int gate_dbchannel_on_upstream(struct dbChannel *chan, void *upstream) {
+    void *gh = gate_handle_from_dbchannel(chan);
+    return gh && gate_handle_on_upstream(gh, upstream);
 }
 
 int dbChannel_get_count(struct dbChannel *chan, int buffer_type, void *pbuffer, long *nRequest, void *pfl) {

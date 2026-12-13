@@ -2065,6 +2065,174 @@ static int clear_channel_reply ( caHdrLargeArray *mp,
 }
 
 /*
+ * GATEWAY PATCH: server-side channel disconnect, for upstream disconnects.
+ *
+ * An IOC never disconnects a channel on its own, so rsrv never sends CA_PROTO_SERVER_DISCONN.
+ * A gateway must, when the upstream channel goes away, as PCAS (the old Gateway) does: the
+ * client then forgets the channel (libca sends no CA_PROTO_CLEAR_CHANNEL) and searches for it
+ * again, which the gateway answers once the upstream channel is back.
+ *
+ * rsrv_gate_disconnect_channels() (any thread) only flags the matching channels: a client's
+ * requests are processed by its own thread without a lock on the channel, so it alone may
+ * change one. It does so in rsrv_gate_client_work() between requests (camsgtask() wakes up
+ * at least once a second for it): monitors and a pending put-notify are cancelled, the client
+ * is told, and the channel stays registered as a "zombie" for RSRV_GATE_ZOMBIE_GRACE seconds.
+ * A request the client sent before it saw the disconnect then gets an error reply, where an
+ * unknown channel ID would make rsrv drop the whole circuit. Afterwards it is reclaimed like
+ * clear_channel_reply() does. A client disconnecting meanwhile frees zombies as any channel.
+ */
+#define RSRV_GATE_ZOMBIE_GRACE 10.0
+
+void rsrv_gate_disconnect_channels ( int (*match)(struct dbChannel *, void *), void *arg )
+{
+    struct client *client;
+
+    if ( !clientQlock ) {
+        return;
+    }
+    LOCK_CLIENTQ;
+    for ( client = (struct client *) ellFirst ( &clientQ ); client;
+            client = (struct client *) ellNext ( &client->node ) ) {
+        ELLLIST *list[] = {&client->chanList, &client->chanPendingUpdateARList};
+        size_t i;
+
+        if ( client->proto != IPPROTO_TCP || !client->chanListLock ) {
+            continue;
+        }
+        epicsMutexMustLock ( client->chanListLock );
+        for ( i = 0; i < NELEMENTS(list); i++ ) {
+            struct channel_in_use *pciu = (struct channel_in_use *) ellFirst ( list[i] );
+            for ( ; pciu; pciu = (struct channel_in_use *) ellNext ( &pciu->node ) ) {
+                if ( !pciu->gateDisconnect && !pciu->gateZombie && pciu->dbch &&
+                        match ( pciu->dbch, arg ) ) {
+                    pciu->gateDisconnect = 1;
+                    client->gateWork = 1;
+                }
+            }
+        }
+        epicsMutexUnlock ( client->chanListLock );
+    }
+    UNLOCK_CLIENTQ;
+}
+
+static void rsrv_gate_cancel_io ( struct client *client, struct channel_in_use *pciu )
+{
+    struct event_ext *pevext;
+
+    rsrvFreePutNotify ( client, pciu->pPutNotify );
+    pciu->pPutNotify = NULL;
+    while ( TRUE ) {
+        epicsMutexMustLock ( client->eventqLock );
+        pevext = (struct event_ext *) ellGet ( &pciu->eventq );
+        epicsMutexUnlock ( client->eventqLock );
+        if ( !pevext ) {
+            break;
+        }
+        if ( pevext->pdbev ) {
+            db_cancel_event ( pevext->pdbev );
+        }
+        freeListFree ( rsrvEventFreeList, pevext );
+    }
+    db_flush_extra_labor_event ( client->evuser );
+}
+
+void rsrv_gate_client_work ( struct client *client )
+{
+    ELLLIST *list[] = {&client->chanList, &client->chanPendingUpdateARList};
+    struct channel_in_use **todo = NULL;
+    char *reclaim = NULL;
+    size_t n = 0, cap = 0, i, k;
+    epicsTimeStamp now;
+    int more = 0;
+
+    epicsTimeGetCurrent ( &now );
+    epicsMutexMustLock ( client->chanListLock );
+    for ( i = 0; i < NELEMENTS(list); i++ ) {
+        struct channel_in_use *pciu = (struct channel_in_use *) ellFirst ( list[i] );
+        while ( pciu ) {
+            struct channel_in_use *next = (struct channel_in_use *) ellNext ( &pciu->node );
+            int doReclaim = 0;
+            if ( pciu->gateZombie ) {
+                if ( epicsTimeDiffInSeconds ( &now, &pciu->gateZombieSince ) < RSRV_GATE_ZOMBIE_GRACE ) {
+                    more = 1;
+                    pciu = next;
+                    continue;
+                }
+                doReclaim = 1;
+            }
+            else if ( !pciu->gateDisconnect ) {
+                pciu = next;
+                continue;
+            }
+            if ( n == cap ) {
+                size_t ncap = cap ? 2 * cap : 16;
+                struct channel_in_use **t = realloc ( todo, ncap * sizeof(*todo) );
+                char *r = realloc ( reclaim, ncap );
+                if ( t ) todo = t;
+                if ( r ) reclaim = r;
+                if ( !t || !r ) {
+                    more = 1; /* try again later */
+                    break;
+                }
+                cap = ncap;
+            }
+            if ( doReclaim ) {
+                /* as in clear_channel_reply() */
+                ellDelete ( list[i], &pciu->node );
+                pciu->state = rsrvCS_shutdown;
+            }
+            else {
+                pciu->gateDisconnect = 0;
+                pciu->gateZombie = 1;
+                pciu->gateZombieSince = now;
+                more = 1;
+            }
+            todo[n] = pciu;
+            reclaim[n] = (char) doReclaim;
+            n++;
+            pciu = next;
+        }
+    }
+    client->gateWork = more;
+    epicsMutexUnlock ( client->chanListLock );
+
+    for ( k = 0; k < n; k++ ) {
+        struct channel_in_use *pciu = todo[k];
+        int status;
+
+        /* A zombie may have been given new IO by a stale request: cancel again. */
+        rsrv_gate_cancel_io ( client, pciu );
+        if ( !reclaim[k] ) {
+            SEND_LOCK ( client );
+            status = cas_copy_in_header ( client, CA_PROTO_SERVER_DISCONN,
+                0u, 0u, 0u, pciu->cid, 0u, NULL );
+            if ( status == ECA_NORMAL ) {
+                cas_commit_msg ( client, 0u );
+            }
+            SEND_UNLOCK ( client );
+            continue;
+        }
+        status = asRemoveClient ( &pciu->asClientPVT );
+        if ( status && status != S_asLib_asNotActive ) {
+            errMessage ( status, dbChannelName ( pciu->dbch ) ); /* no record behind it */
+        }
+        LOCK_CLIENTQ;
+        status = bucketRemoveItemUnsignedId ( pCaBucket, &pciu->sid );
+        if ( status == S_bucket_success ) {
+            rsrvChannelCount--;
+        }
+        UNLOCK_CLIENTQ;
+        if ( status != S_bucket_success ) {
+            errMessage ( status, "Bad resource id during gateway channel disconnect" );
+        }
+        dbChannelDelete ( pciu->dbch );
+        freeListFree ( rsrvChanFreeList, pciu );
+    }
+    free ( todo );
+    free ( reclaim );
+}
+
+/*
  *
  *  event_cancel_reply()
  *
