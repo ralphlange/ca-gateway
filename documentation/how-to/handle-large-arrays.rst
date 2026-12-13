@@ -9,12 +9,19 @@ Allow large arrays
 Channel Access limits the size of arrays to ``EPICS_CA_MAX_ARRAY_BYTES``
 (16 kB by default, unless ``EPICS_CA_AUTO_ARRAY_BYTES`` is in effect).
 The gateway is a client and a server,
-so set it in the gateway's environment at least as large as on the IOCs.
-Do it in the startup script, before ``gateLoadConfig``:
+so set it in the gateway's environment at least as large as on the IOCs,
+before starting it (the gateway's shell has no ``epicsEnvSet``).
+In a systemd unit (see :doc:`run-as-a-service`):
 
-.. code-block:: text
+.. code-block:: ini
 
-   epicsEnvSet EPICS_CA_MAX_ARRAY_BYTES 20000000
+   Environment=EPICS_CA_MAX_ARRAY_BYTES=20000000
+
+or on the command line:
+
+.. code-block:: console
+
+   $ EPICS_CA_MAX_ARRAY_BYTES=20000000 ./st.cmd
 
 The clients need the same setting.
 

@@ -36,7 +36,7 @@ In the configuration file's ``pvs``, the target uses ``$1`` instead:
 Give the alias its own access rights
 ------------------------------------
 
-The access security group and level follow the target:
+The access security group and level come after the target in the ``ALIAS`` line:
 
 .. code-block:: text
 

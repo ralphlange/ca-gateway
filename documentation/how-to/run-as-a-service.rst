@@ -10,6 +10,8 @@ and let systemd start procServ.
 
 ``examples/procServ/`` in the source tree has all files of such a setup:
 startup script, configuration, systemd unit.
+(They use generic names, ``gateway.*`` in ``/etc/epics/gateway``;
+this page sets up a gateway called ``office``.)
 
 Write a startup script
 ----------------------
@@ -19,10 +21,12 @@ Put the commands into a file, for example ``/etc/gateway/office/st.cmd``:
 .. code-block:: text
 
    #!/opt/epics/gateway/bin/linux-x86_64/gateway
-   epicsEnvSet EPICS_CA_MAX_ARRAY_BYTES 10000000
    gateLoadConfig office.json
    gateStart
 
+The gateway's shell has no ``epicsEnvSet``:
+set environment variables such as ``EPICS_CA_MAX_ARRAY_BYTES`` in its environment
+(below, in the systemd unit).
 Relative paths are relative to the working directory,
 paths in the configuration file relative to that file.
 The first line makes the script executable, as for an IOC
@@ -55,7 +59,8 @@ Run it under procServ
    on which the gateway ends in the same orderly way as on ``exit``:
    buffered messages (the error log, put-logging to a log server) are sent first.
    procServ's default, SIGKILL, loses them.
-   (The gateway also ends this way on SIGHUP and SIGINT.)
+   (The gateway also ends this way on SIGHUP and SIGINT.
+   If the orderly exit takes longer than 5 seconds, it ends anyway.)
 
 ``--holdoff=5``
    procServ waits 5 seconds before restarting the gateway (default 15).
@@ -77,6 +82,7 @@ Create ``/etc/systemd/system/gateway-office.service``:
    WorkingDirectory=/etc/gateway/office
    RuntimeDirectory=gateway
    LogsDirectory=gateway
+   Environment=EPICS_CA_MAX_ARRAY_BYTES=10000000
    ExecStart=/usr/bin/procServ --foreground --quiet --name=office \
        --ignore=^D^C --killsig=15 --holdoff=5 \
        --logfile=/var/log/gateway/office.log --logstamp \

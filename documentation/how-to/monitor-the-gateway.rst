@@ -10,7 +10,7 @@ Give each server a ``statusprefix`` in the configuration file:
 
    "statusprefix": "gw:office:"
 
-or use the command, after loading the access security file:
+or use the command:
 
 .. code-block:: text
 
@@ -39,7 +39,8 @@ What to watch
 ``queueDepth``, ``queueDropped``
    Whether all clients keep up.
    ``queueDropped`` should not grow.
-   If it does, ``gateQueueReport 1`` in the gateway's shell shows which client falls behind.
+   If it does, ``gateQueueReport 1`` in the gateway's shell shows whether a single client's queue is behind
+   (it lists queues, not clients; ``casr 1`` lists the clients).
 
 Archive these PVs with your archiver to see trends,
 and add alarms to them as you would for an IOC's health PVs.

@@ -123,3 +123,7 @@ Clients
 
 Clients need no change,
 as long as the gateway keeps the address and port of the |v2|.
+One exception:
+an alarm handler (ALH) can't show acknowledgement state through this gateway yet,
+as it doesn't serve ``DBR_STSACK_STRING``
+(see :doc:`../explanation/architecture`).

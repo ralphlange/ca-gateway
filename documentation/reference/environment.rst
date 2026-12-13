@@ -57,5 +57,7 @@ A gateway uses these ports:
      - Searches for PVs on IOCs
    * - 5065 (``EPICS_CA_REPEATER_PORT``), UDP, local
      - The CA repeater, for the upstream clients' beacons
+   * - 5065 (``EPICS_CA_REPEATER_PORT``), UDP (outgoing)
+     - The servers' beacons to the clients' networks
    * - 7011 (default), TCP (outgoing)
      - Put logs to log servers

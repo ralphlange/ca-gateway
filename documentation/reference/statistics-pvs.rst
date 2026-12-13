@@ -99,7 +99,8 @@ All of these are of type ``DBF_LONG`` and sum over all clients' queues.
 
 A ``queueDepth`` that stays above zero, or a growing ``queueDropped``,
 means that a client doesn't read its updates fast enough.
-``gateQueueReport 1`` shows which one.
+``gateQueueReport 1`` shows whether it's one client's queue
+(by queue, not by client), ``casr 1`` lists the clients.
 
 Compared to the |v2|
 --------------------

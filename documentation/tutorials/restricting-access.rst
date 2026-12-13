@@ -113,8 +113,10 @@ A server can't be changed once it has started, so restart the gateway:
 
    $ $GATEWAY
    epics> gateLoadConfig gw.json
+   ...
    gateLoadConfig: 'gw.json' loaded
    epics> gateStart
+   ...
    gateStart: CA server running
 
 If you made a mistake in one of the files, ``gateLoadConfig`` names the file and line and loads nothing at all.

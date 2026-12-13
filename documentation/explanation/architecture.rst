@@ -42,9 +42,17 @@ The layers
 rsrv
    A copy of the server of EPICS Base 7.0,
    compiled into the gateway so that it works with both Base 3.15 and 7.0.
-   It is changed in one respect only:
-   each network interface can have its own port,
-   which allows several gateway servers on one host.
+   It is changed in a few places, each marked ``GATEWAY PATCH`` in the source:
+
+   * each network interface can have its own port,
+     which allows several gateway servers on one host;
+   * it can disconnect a client's channel when the PV disconnects at the IOC
+     (an IOC's server never needs to);
+   * it can restart its fast beacon sequence (a beacon anomaly)
+     when PVs come back;
+   * its error messages name the channel, as there is no record behind it;
+   * an access security file loaded for the first time while it runs
+     applies to the channels already open.
 
 Database shim
    Implements the functions ``rsrv`` uses to find, read, write and monitor records,
@@ -86,14 +94,33 @@ Two request types are not answered:
 ``DBR_STSACK_STRING``, which carries a PV's alarm acknowledgement state,
 and ``DBR_CLASS_NAME``, its record type.
 The cache has neither.
-So an alarm handler such as ALH can't show acknowledgement state through the gateway,
-as through the |v2|.
+So an alarm handler such as ALH can't show acknowledgement state through this gateway,
+unlike through the |v2|, which subscribed to ``DBR_STSACK_STRING`` at the IOC for that.
+
+.. todo::
+
+   Serve ``DBR_STSACK_STRING``, as the |v2| did,
+   from an upstream subscription of that type, so that the Alarm Handler works through the gateway.
 
 The cache is always up to date,
 because the gateway keeps its subscription while any client uses the PV.
 That's why the |v2|'s ``-no_cache`` option isn't needed:
 reads never return stale values.
 See :doc:`channel-lifecycle` for when subscriptions start and end.
+
+Data types
+----------
+
+The gateway converts the cached value to the type a client asks for, as an IOC does,
+with a few points of its own:
+
+* An enum asked for as a string gives its state string from the cached properties,
+  an empty string for a state without one, and ``Illegal Value`` beyond the last possible state.
+* A float or double asked for as a string is formatted with the precision (``PREC``) of the PV.
+* ``DBR_CHAR`` values are unsigned, as Channel Access defines them,
+  also when asked for as a wider type or a string, and in the put logs.
+  (A record's signed ``CHAR`` field, which an IOC itself converts as signed,
+  therefore reads as unsigned through the gateway.)
 
 Threads
 -------
@@ -102,4 +129,8 @@ Threads
 and the client library has threads for each IOC connection.
 The gateway adds one thread per client to send it its updates
 (see :doc:`event-delivery`)
-and one thread that cleans up unused channels and subscriptions once a second.
+and one thread that, once a second, cleans up unused channels and subscriptions,
+passes disconnects of PVs on to the clients,
+and sends a beacon anomaly that had to wait for the reconnect inhibit time.
+A timer computes the rate statistics,
+and a thread handles the signals that end the gateway.

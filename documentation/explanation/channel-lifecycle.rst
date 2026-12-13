@@ -82,7 +82,8 @@ If the PV still isn't connected after the wait
 (for example because the IOC went away in between),
 the gateway refuses the channel,
 and the client searches for it again.
-(Granted, it would keep the type and size the gateway had to assume.)
+(Had the channel been granted, it would have kept a type and size the gateway could only guess,
+as these are fixed when a channel connects.)
 If the PV is connected but its first updates haven't arrived,
 the client's channel connects,
 and reads fail until data arrives.
@@ -106,6 +107,9 @@ Writing
 
 Writes are passed to the IOC.
 A write with completion callback (``caput -c``) completes for the client when it completes at the IOC.
+A plain write that the gateway can't pass on
+(the PV is disconnected, or the IOC refuses the gateway write access)
+fails for the client with ``ECA_PUTFAIL``.
 
 Letting go
 ----------

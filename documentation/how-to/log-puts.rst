@@ -33,7 +33,11 @@ Log to a local file
 
    gateLoadPutLogFile /var/log/gateway/puts.log
 
-Each write appends a line like
+The file is emptied each time this command runs,
+so also at every start of the gateway (under procServ, at every restart):
+it holds the writes since the last start.
+For a record that survives restarts, use a log server (below).
+Each write adds a line like
 
 .. code-block:: text
 
@@ -57,11 +61,12 @@ or in caPutLog's JSON format:
 
    gateLoadPutLogJson "logserver.example.org:7011" 1 0
 
-The first argument may list several servers.
+The first argument may list several servers, separated by spaces.
+Running the command again adds servers; they can't be removed.
 The second chooses what to log:
 ``0`` only writes that change the value,
 ``1`` every write,
-``-1`` nothing (switch this log off).
+``-1`` nothing (switch this log off; the first argument must still be a valid address).
 The third argument is not used.
 
 The three logs are independent:

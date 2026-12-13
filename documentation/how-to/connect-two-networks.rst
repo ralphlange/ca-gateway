@@ -96,6 +96,7 @@ Open the firewall
 On the gateway host, allow on the office interface:
 
 * incoming UDP and TCP to port 5064 (searches and connections),
+* outgoing UDP to port 5065 (the gateway's beacons, which tell clients it is there),
 
 and on the machine interface:
 

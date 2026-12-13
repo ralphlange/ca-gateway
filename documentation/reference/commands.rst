@@ -7,17 +7,23 @@ The gateway is started as ``gateway [startup-script]``.
 Like an IOC, it runs the commands of the startup script, if one is given,
 then opens an EPICS shell (``iocsh``) on its standard input, its console;
 it is configured and controlled with the commands below.
-All other ``iocsh`` commands of EPICS Base are available too,
-for example ``epicsEnvSet``, ``< file`` to read commands from a file, and ``help``.
+Of the shell's own commands, ``help``, ``exit``, ``< file`` (read commands from a file),
+``iocshLoad``, ``iocshRun``, ``iocshCmd`` and ``on`` are available,
+but not those an IOC adds, such as ``epicsEnvSet`` or ``var``:
+set environment variables (for example ``EPICS_CA_MAX_ARRAY_BYTES``) before starting the gateway.
+If the startup script fails, for example because a file is missing,
+the gateway reports it and keeps running, as far as configured.
 
 The gateway ends when the shell ends:
 on ``exit``, or when standard input is closed.
-SIGTERM, SIGHUP and SIGINT end it in the same orderly way.
+SIGTERM, SIGHUP and SIGINT end it in the same orderly way;
+if that takes longer than 5 seconds, it ends anyway.
 See :doc:`../how-to/run-as-a-service` for running it under procServ,
 which keeps its console open and restarts it when it ends.
 
 Arguments containing spaces must be quoted.
-Lists (interfaces, clients, hosts) are separated by spaces or commas, in one quoted argument.
+Lists of interfaces, clients and hosts are separated by spaces or commas, in one quoted argument;
+address lists (``<addrlist>``, the put logs' ``<addresses>``) by spaces only.
 An empty argument is written ``""``.
 
 Setting up
@@ -39,7 +45,8 @@ Setting up
       gateCreateClient machine "10.0.1.255 10.0.2.17" 0 0
 
 ``gateCreateServer <name> <interfaces> <clients> <addrlist> <autoaddrlist> <serverport>``
-   Create a server, as in the configuration file's ``servers``.
+   Create a server, as in the configuration file's ``servers``
+   (except ``ignoreaddr``, which only the configuration file can set).
    ``<interfaces>`` and ``<clients>`` are lists;
    ``<addrlist>`` and ``<autoaddrlist>`` are the beacon destinations;
    ``<serverport>`` ``0`` means the default port.
@@ -53,7 +60,7 @@ Setting up
    Load the access security file (ACF) for the whole gateway.
    Running it again replaces the rules;
    if the new file doesn't parse, the previous rules stay in force.
-   Load it before ``gateInitStats``.
+   The rules apply to existing channels too, also when the first file is loaded while the gateway runs.
 
 ``gateInitStats <server> <prefix> [<as_group>]``
    Create the statistics PVs on a server, named ``<prefix>`` followed by the statistic's name.
@@ -132,18 +139,18 @@ Tuning
    ``<maxElements>`` is the number of updates (default 2000),
    ``<maxBytes>`` the size of their data (default 16 MiB);
    ``0`` means no limit.
-   ``<policy>`` is what happens to a PV's update when a limit is reached:
-   ``oldest`` drops the PV's oldest queued update (the default),
-   ``newest`` replaces the PV's newest queued update with it.
-   Either way only updates that a later one of the same PV supersedes are dropped,
-   so a client always gets each PV's latest value.
+   ``<policy>`` is what happens to an update of a subscription (monitor) when a limit is reached:
+   ``oldest`` drops the subscription's oldest queued update (the default),
+   ``newest`` replaces its newest queued update with it.
+   Either way only updates that a later one of the same subscription supersedes are dropped,
+   so a client always gets each subscription's latest value.
    Applies to existing queues at once.
    See :doc:`../explanation/event-delivery`.
 
 Put logging
 -----------
 
-These commands exist only if the gateway was built with caPutLog support
+These commands work only if the gateway was built with caPutLog support
 (see :doc:`build-options`);
 otherwise they print that the feature is not built in.
 Puts are logged only for PVs whose access security group has a rule with ``TRAPWRITE``.
@@ -151,11 +158,13 @@ See :doc:`../how-to/log-puts` and :doc:`put-log-formats`.
 
 ``gateLoadPutLogText <addresses> <config> <timeout>``
    Send put logs in caPutLog's text format to log servers.
-   ``<addresses>`` is a list of ``host[:port]`` (default port 7011).
+   ``<addresses>`` is a space-separated list of ``host[:port]`` (default port 7011).
+   Running the command again adds its servers to those already configured;
+   they can't be removed, but the log can be switched off.
    ``<config>``:
-   ``-1`` switches this log off,
+   ``-1`` switches this log off (still with a valid address as first argument),
    ``0`` logs only puts that change the value,
-   ``1`` and ``2`` log every put.
+   ``1`` and ``2`` log every put (as does any other value).
    ``<timeout>`` is accepted for compatibility and ignored.
 
 ``gateLoadPutLogJson <addresses> <config> <timeout>``
@@ -163,6 +172,9 @@ See :doc:`../how-to/log-puts` and :doc:`put-log-formats`.
 
 ``gateLoadPutLogFile <file>``
    Write every put to a local file, in the format of the |v2|'s ``-putlog`` option.
+   The file is emptied each time the command runs,
+   so also at every start of the gateway (under procServ, at every restart);
+   for a record that survives restarts, log to a log server.
 
 Reports
 -------
@@ -176,6 +188,7 @@ Reports
    the route the name takes (or that it is denied),
    with its upstream name, clients, access security group and level,
    and the access the client gets: ``READ WRITE``, ``READ`` or ``NONE``.
+   Useful when a PV isn't found or a write is refused (see :doc:`../how-to/troubleshoot`).
    ``<user>`` is the client's user name,
    ``<peer>`` its host, as a name or an IPv4 address:
    ``DENY FROM`` routes match its address,
@@ -194,8 +207,16 @@ Reports
 
 ``gateQueueReport <level>``
    Print the totals of the client queues;
-   with ``<level>`` greater than 0, also each client's queue.
+   with ``<level>`` greater than 0, also each queue,
+   identified by its address only, not by the client's host or user.
 
 ``casr [<level>]``
    The report of the Channel Access server, as on an IOC:
    the connected clients, and with higher levels their channels.
+
+``casmatch <pattern> [<level>]``
+   The clients that have channels whose names match ``<pattern>``
+   (``*`` and ``?``, case-sensitive, on the name the client asked for):
+   level 0 counts them, 1 adds the clients, 2 the channel names,
+   3 their access rights, 4 connection details.
+   It holds the server's locks while reporting, which can delay Channel Access traffic.

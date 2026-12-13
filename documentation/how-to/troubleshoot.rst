@@ -9,6 +9,15 @@ the gateway ends when its shell ends.
 Run it under procServ, which keeps its console open,
 as described in :doc:`run-as-a-service`.
 
+The gateway runs but serves nothing
+-----------------------------------
+
+The startup script failed, for example because a file is missing:
+the gateway reports the error, keeps running, and has only what came before it.
+Look for the error in its output (under procServ, in the console log).
+Note that the gateway's shell has no ``epicsEnvSet``;
+set environment variables before starting it.
+
 ``gateLoadConfig`` reports errors
 ---------------------------------
 
@@ -27,7 +36,9 @@ for example by loading the same file twice.
 A PV is not found through the gateway
 -------------------------------------
 
-Work through these from the client towards the IOC:
+``gateAsTest <server> <name> <user> <host> ""`` on the gateway's console shows at once
+whether the server's routes allow the name, and where it goes upstream.
+Otherwise work through these from the client towards the IOC:
 
 #. **The client doesn't search the gateway.**
    Check the client's ``EPICS_CA_ADDR_LIST`` and, if the server has its own port, the port in it.
@@ -38,7 +49,8 @@ Work through these from the client towards the IOC:
    that patterns must match the whole name,
    and that a name matching no ``ALLOW`` is hidden.
 #. **The gateway can't find the PV upstream.**
-   Check the client's ``addrlist`` and ``serverport`` with ``gateRouteReport``.
+   Check the client's ``addrlist`` and ``serverport`` in the configuration,
+   or in the ``client '...' created`` line the gateway prints when it creates the client.
    Try ``caget`` on the gateway host with the same address list:
 
    .. code-block:: console
@@ -57,11 +69,14 @@ This takes a fraction of a second and is normal.
 A write is refused
 ------------------
 
+``gateAsTest <server> <name> <user> <host> ""`` shows the access the gateway grants that user and host.
+
 * ``"readOnly": true`` in the configuration makes every PV read-only.
 * The access security file:
-  check the group of the route (``gateRouteReport``) and the rules of that group.
+  check the group of the route (``gateRouteReport``, ``gateAsTest``) and the rules of that group.
   User and host names are those the client reports, and are case sensitive.
 * The IOC's own access security applies to the gateway's user and host, not the client's.
+  A plain write (without callback) that the IOC refuses fails for the client with ``ECA_PUTFAIL``.
 
 Clients report the same PV on two servers
 -----------------------------------------
@@ -73,7 +88,8 @@ See :doc:`prevent-loops`, and :ref:`the clients section <how-to-two-networks-cli
 A client gets updates late or misses some
 ------------------------------------------
 
-Look at ``queueDepth`` and ``queueDropped``, and run ``gateQueueReport 1``.
+Look at ``queueDepth`` and ``queueDropped``, and run ``gateQueueReport 1``
+(it lists queues, not clients; ``casr 1`` lists the clients).
 If one client's queue is full, that client (or its network) is too slow for its subscriptions;
 the other clients are not affected.
 See :doc:`handle-large-arrays`.

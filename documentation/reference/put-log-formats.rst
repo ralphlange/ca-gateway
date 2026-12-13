@@ -68,6 +68,7 @@ Values are not quoted.
 
 Every put is written to the file, regardless of the configuration of the other two logs,
 and the file is flushed after each line.
+``gateLoadPutLogFile`` empties the file, so it holds the puts since the gateway's last start.
 
 Filtering
 ---------

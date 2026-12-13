@@ -140,17 +140,21 @@ A server is a set of network interfaces on which the gateway accepts Channel Acc
    The TCP and UDP port the server listens on.
    Servers can share a port if their interface addresses differ, and an address if their ports differ;
    an address and port belong to one server only.
-   A server with its own port never moves to another port:
+   A server whose port differs from the default port never moves to another port:
    if the port is taken, the interface is skipped with an error.
-   A server on the default port moves to a random TCP port if the default one is taken, as an IOC does.
+   A server on the default port (also when given explicitly)
+   moves to a random TCP port if the default one is taken, as an IOC does.
 
 ``addrlist`` (string or list of strings, default empty)
    Where to send beacons, in addition to the automatic destinations:
    like ``EPICS_CAS_BEACON_ADDR_LIST``.
 
 ``autoaddrlist`` (boolean, default ``true``)
-   Whether to send beacons to the broadcast addresses of all the host's interfaces:
+   Whether to send beacons to the broadcast addresses of the server's interfaces
+   (of all the host's interfaces for ``0.0.0.0``):
    like ``EPICS_CAS_AUTO_BEACON_ADDR_LIST``.
+   As beacon settings are merged (see the note below),
+   ``true`` on one server sends beacons to the broadcast addresses of all servers' interfaces.
 
 ``ignoreaddr`` (string or list of strings, default empty)
    Client addresses whose searches are ignored:
@@ -183,7 +187,9 @@ A server is a set of network interfaces on which the gateway accepts Channel Acc
 
    Beacons and the ignore list are not really per server.
    The gateway runs a single Channel Access server for all its servers:
-   the beacon destinations and ignored addresses of all servers are merged, and beacons for each server port go to every destination.
+   the beacon destinations and ignored addresses of all servers are merged
+   (``autoaddrlist`` counts as ``true`` if it is for any server),
+   and beacons for each server port go to every destination.
 
 .. _ref-config-routes:
 

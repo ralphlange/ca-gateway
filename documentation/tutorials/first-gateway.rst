@@ -126,8 +126,8 @@ you don't want this tutorial gateway to announce itself on your real network.
 Start the gateway
 -----------------
 
-Started without arguments, the gateway opens an interactive EPICS shell,
-the same shell an IOC has, and you configure it with commands.
+Started without arguments, the gateway opens an interactive EPICS shell (``iocsh``),
+as an IOC does, and you configure it with commands.
 (For a gateway in service, these commands go into a startup script, as for an IOC.)
 In the third terminal:
 
@@ -135,12 +135,15 @@ In the third terminal:
 
    $ $GATEWAY
    epics> gateLoadConfig gw.json
+   ...
    gateLoadConfig: 'gw.json' loaded
    epics> gateStart
+   ...
    gateStart: CA server running
    epics>
 
 The gateway is running.
+(``...`` stands for more messages, about the clients, servers and interfaces it set up.)
 Leave this terminal open:
 when its shell ends (``exit`` or :kbd:`Ctrl-D`), the gateway ends.
 
