@@ -117,8 +117,9 @@ you don't want this tutorial gateway to announce itself on your real network.
 Start the gateway
 -----------------
 
-The gateway has no command line options.
-It starts an interactive EPICS shell, the same shell an IOC has, and you configure it with commands.
+Started without arguments, the gateway opens an interactive EPICS shell,
+the same shell an IOC has, and you configure it with commands.
+(For a gateway in service, these commands go into a startup script, as for an IOC.)
 In the third terminal:
 
 .. code-block:: console

@@ -1,24 +1,67 @@
 Run the gateway as a service
 ============================
 
-The gateway reads its commands from standard input and ends when standard input is closed.
-A service manager normally starts programs with standard input closed or connected to ``/dev/null``,
-which would end the gateway at once.
-So the startup commands must be fed in through a pipe that stays open.
+Like an IOC, the gateway runs the startup script given on its command line,
+then reads commands from its console (standard input),
+and ends when the console is closed.
+Run it under `procServ <https://github.com/ralphlange/procServ>`_,
+which gives it a console you can connect to and restarts it whenever it ends,
+and let systemd start procServ.
+
+``examples/procServ/`` in the source tree has all files of such a setup:
+startup script, configuration, systemd unit.
 
 Write a startup script
 ----------------------
 
-Put the commands into a file, for example ``/etc/gateway/office.cmd``:
+Put the commands into a file, for example ``/etc/gateway/office/st.cmd``:
 
 .. code-block:: text
 
+   #!/opt/epics/gateway/bin/linux-x86_64/gateway
    epicsEnvSet EPICS_CA_MAX_ARRAY_BYTES 10000000
-   gateLoadConfig /etc/gateway/office.json
+   gateLoadConfig office.json
    gateStart
 
-Run it with systemd
--------------------
+Relative paths are relative to the working directory,
+paths in the configuration file relative to that file.
+The first line makes the script executable, as for an IOC
+(the shell skips it as a comment).
+Try it:
+
+.. code-block:: console
+
+   $ cd /etc/gateway/office
+   $ ./st.cmd
+   ...
+   gateStart: CA server running
+   epics>
+
+Run it under procServ
+---------------------
+
+.. code-block:: console
+
+   $ cd /etc/gateway/office
+   $ procServ -n office -i ^D^C --killsig=15 --holdoff=5 20000 ./st.cmd
+   $ telnet localhost 20000
+
+``-i ^D^C``
+   Ignores ``^D`` and ``^C`` on the console:
+   they would end the gateway.
+
+``--killsig=15``
+   procServ's kill command ``^X`` then sends SIGTERM,
+   on which the gateway ends in the same orderly way as on ``exit``:
+   buffered messages (the error log, put-logging to a log server) are sent first.
+   procServ's default, SIGKILL, loses them.
+   (The gateway also ends this way on SIGHUP and SIGINT.)
+
+``--holdoff=5``
+   procServ waits 5 seconds before restarting the gateway (default 15).
+
+Start procServ with systemd
+---------------------------
 
 Create ``/etc/systemd/system/gateway-office.service``:
 
@@ -31,43 +74,60 @@ Create ``/etc/systemd/system/gateway-office.service``:
 
    [Service]
    User=gateway
-   WorkingDirectory=/var/lib/gateway
-   ExecStart=/bin/sh -c '{ cat /etc/gateway/office.cmd; exec sleep infinity; } | exec /opt/epics/gateway/bin/linux-x86_64/gateway'
-   Restart=on-failure
-   RestartSec=10
+   WorkingDirectory=/etc/gateway/office
+   RuntimeDirectory=gateway
+   LogsDirectory=gateway
+   ExecStart=/usr/bin/procServ --foreground --quiet --name=office \
+       --ignore=^D^C --killsig=15 --holdoff=5 \
+       --logfile=/var/log/gateway/office.log --logstamp \
+       unix:/run/gateway/office \
+       /opt/epics/gateway/bin/linux-x86_64/gateway st.cmd
+   Restart=always
 
    [Install]
    WantedBy=multi-user.target
 
-``sleep infinity`` keeps the pipe, and so the gateway's standard input, open.
-The gateway's output goes to the journal:
+procServ runs in the foreground, as systemd expects,
+restarts the gateway whenever it ends,
+and writes everything on the console, time-stamped, to the log file.
+Its console is a UNIX socket here, accessible to local users only:
 
 .. code-block:: console
 
    $ sudo systemctl daemon-reload
    $ sudo systemctl enable --now gateway-office
-   $ journalctl -u gateway-office -f
+   $ socat -,raw,echo=0 UNIX-CONNECT:/run/gateway/office
 
-``Restart=on-failure`` restarts the gateway if it crashes,
-which replaces the |v2|'s ``-server`` mode.
+(procServUtils' ``manage-procs`` can create such units, too.)
+
+Restart the gateway
+-------------------
+
+The gateway reads its configuration when it starts,
+and a server can't be changed while it runs.
+To apply a changed configuration file, restart the gateway:
+``exit`` on its console, or procServ's kill command ``^X``.
+procServ starts it again after the holdoff time.
+Routes (``gateAddPV``, ``gateAddDeny``, ``gateLoadPVList``, ``gateClearRoutes``)
+and the access security file (``gateLoadAccess``)
+can be changed on the console without a restart.
+
+Clients notice a restart like that of an IOC:
+their channels disconnect,
+and the restarted gateway's beacons make them search again at once.
 
 Run several gateways on one host
 --------------------------------
 
-Give each its own service, configuration and startup script.
+Give each its own procServ, service, console endpoint, configuration and startup script.
 Gateways on one host must not use the same address and port for their servers.
 Often one gateway with several servers is simpler:
 see :doc:`serve-several-networks`.
 
-Limitations
------------
+Without procServ
+----------------
 
-A gateway started this way has no interactive shell:
-you can't run commands such as ``gateRouteReport`` or ``gateAddPV`` while it runs.
-Use the statistics PVs (:doc:`monitor-the-gateway`) to watch it,
-and change routes by changing the files and restarting the service.
-
-.. todo::
-
-   Describe running under ``procServ`` with an interactive shell,
-   once the gateway can read a startup script given on its command line.
+The gateway ends when its standard input is closed,
+right after the startup script if a service manager starts it with standard input closed
+or connected to ``/dev/null``.
+procServ provides a console that stays open.

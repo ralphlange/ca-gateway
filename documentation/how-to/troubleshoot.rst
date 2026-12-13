@@ -6,7 +6,8 @@ The gateway ends right after starting
 
 Its standard input was closed:
 the gateway ends when its shell ends.
-Keep standard input open, as described in :doc:`run-as-a-service`.
+Run it under procServ, which keeps its console open,
+as described in :doc:`run-as-a-service`.
 
 ``gateLoadConfig`` reports errors
 ---------------------------------

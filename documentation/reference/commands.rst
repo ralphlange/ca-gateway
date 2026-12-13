@@ -3,15 +3,18 @@
 Shell commands
 ==============
 
-The gateway has no command line options.
-When started, it opens an EPICS shell (``iocsh``) on its standard input,
-and is configured and controlled with the commands below.
+The gateway is started as ``gateway [startup-script]``.
+Like an IOC, it runs the commands of the startup script, if one is given,
+then opens an EPICS shell (``iocsh``) on its standard input, its console;
+it is configured and controlled with the commands below.
 All other ``iocsh`` commands of EPICS Base are available too,
 for example ``epicsEnvSet``, ``< file`` to read commands from a file, and ``help``.
 
 The gateway ends when the shell ends:
 on ``exit``, or when standard input is closed.
-See :doc:`../how-to/run-as-a-service` for how to keep standard input open.
+SIGTERM, SIGHUP and SIGINT end it in the same orderly way.
+See :doc:`../how-to/run-as-a-service` for running it under procServ,
+which keeps its console open and restarts it when it ends.
 
 Arguments containing spaces must be quoted.
 Lists (interfaces, clients, hosts) are separated by spaces or commas, in one quoted argument.

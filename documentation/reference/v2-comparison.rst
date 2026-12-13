@@ -10,8 +10,9 @@ For a step-by-step conversion, see :doc:`../how-to/migrate-from-v2`.
 Command line options
 --------------------
 
-This gateway has no command line options.
-Everything is configured in the configuration file or with shell commands.
+This gateway's only command line argument is an optional startup script of shell commands,
+as for an IOC.
+Everything else is configured in the configuration file or with shell commands.
 
 .. list-table::
    :header-rows: 1
@@ -65,9 +66,9 @@ Everything is configured in the configuration file or with shell commands.
    * - ``-command <file>``, ``-report <file>``
      - Shell commands (``gateRouteReport``, ``gateQueueReport``, ``casr``).
    * - ``-log <file>``
-     - Redirect standard output and error, or use the journal.
+     - procServ's log file (``--logfile``).
    * - ``-server``
-     - A service manager such as ``systemd``.
+     - procServ, started by a service manager such as ``systemd``.
        See :doc:`../how-to/run-as-a-service`.
    * - ``-home <dir>``
      - The working directory;
@@ -127,7 +128,7 @@ Features
        use the shell
    * - Restarting after a crash
      - ``-server`` mode
-     - A service manager
+     - procServ
    * - Updates to clients
      - Sent by the server's main loop
      - A queue and a sending thread for each client;

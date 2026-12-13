@@ -50,8 +50,9 @@ The rest goes into the startup script:
    gateLoadPutLogFile gateway.putlog
    gateStart
 
-``-server`` is replaced by a service manager, see :doc:`run-as-a-service`.
-``-log`` is replaced by redirecting the output, or by the journal.
+``-server`` is replaced by procServ, started by a service manager,
+and ``-log`` by procServ's log file;
+see :doc:`run-as-a-service`.
 
 The timeouts ``-dead_timeout``, ``-inactive_timeout``, ``-disconnect_timeout`` and ``-reconnect_inhibit`` have the same defaults as in the |v2|.
 If you changed them, set them with the matching commands
