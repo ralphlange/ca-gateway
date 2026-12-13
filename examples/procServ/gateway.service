@@ -1,0 +1,25 @@
+# systemd unit running the CA Gateway under procServ (see README.md).
+# Adjust the paths: GATEWAY_TOP (here /opt/epics/gateway) and the configuration
+# directory (here /etc/epics/gateway, holding st.cmd, gateway.json etc.).
+[Unit]
+Description=EPICS CA Gateway (procServ)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gateway
+WorkingDirectory=/etc/epics/gateway
+RuntimeDirectory=gateway
+LogsDirectory=gateway
+# procServ restarts the gateway whenever it exits; systemd restarts procServ.
+ExecStart=/usr/bin/procServ --foreground --quiet --name=gateway \
+    --ignore=^D^C --killsig=15 --holdoff=5 \
+    --logfile=/var/log/gateway/console.log --logstamp \
+    --info-file=/run/gateway/info \
+    unix:/run/gateway/control \
+    /opt/epics/gateway/bin/linux-x86_64/gateway st.cmd
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

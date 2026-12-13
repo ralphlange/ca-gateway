@@ -2,9 +2,14 @@
 #include "gate_db_interface.h"
 #include <iocsh.h>
 #include <epicsExit.h>
+#include <epicsThread.h>
 #include <iostream>
 #include <cstdio>
 #include <cstdlib>
+#ifndef _WIN32
+#  include <signal.h>
+#  include <pthread.h>
+#endif
 
 /* iocshFuncDef gained a trailing `usage` string field in Base 7.0 (flagged by its own
  * IOCSHFUNCDEF_HAS_USAGE feature-detection macro); Base 3.15's is one field shorter. */
@@ -174,20 +179,69 @@ void gateIocRegister(void) {
 }
 }
 
-int main(int argc, char *argv[]) {
-    gate_init(); rsrvIocRegister(); gateIocRegister();
-    // rsrv is only started by gateStart, once the servers (and so its interfaces) are known.
-    std::cout << "CA Gateway (rsrv-based): configure, then gateStart" << std::endl;
-    iocsh(NULL);
-    // Never return from main(): rsrv's server and per-client threads keep running until the
-    // process ends (rsrv has no shutdown in the supported Base versions), so static destructors
-    // would race them -- e.g. a downstream client disconnecting during exit tore down its event
-    // queue (gate_queue_destroy) while g_queues was already destroyed. Stop our own background
-    // threads (gate_shutdown; the upstream CA contexts stay up for rsrv), run Base's epicsAtExit handlers (errlog and logClient flush there), flush
-    // stdio (which covers the put-log file) and leave without running static destructors.
+// The orderly exit, from main() once iocsh() returns (exit, or EOF on stdin) and from
+// signal_thread(). Never returns from main(): rsrv's server and per-client threads keep running
+// until the process ends (rsrv has no shutdown in the supported Base versions), so static
+// destructors would race them -- e.g. a downstream client disconnecting during exit tore down
+// its event queue (gate_queue_destroy) while g_queues was already destroyed. Stop our own
+// background threads (gate_shutdown; the upstream CA contexts stay up for rsrv), run Base's
+// epicsAtExit handlers (errlog and logClient flush there), flush stdio (which covers the
+// put-log file) and leave without running static destructors.
+static void gate_exit(int status) {
     gate_shutdown();
     epicsExitCallAtExits();
     std::cout.flush();
     fflush(NULL);
-    std::_Exit(0);
+    std::_Exit(status);
+}
+
+#ifndef _WIN32
+// SIGTERM, SIGHUP and SIGINT end the gateway like `exit` does, so that, e.g., the put-log file
+// is complete: what a process supervisor sends -- procServ's kill command with --killsig 15,
+// systemd, kill(1) -- or a terminal on hangup or ^C. They are blocked in all threads (main()
+// blocks them before any thread starts) and taken here with sigwait(), where the exit can run
+// normally. If it hangs, the watchdog ends the process anyway.
+static sigset_t g_exitSignals;
+
+static void exit_watchdog(void*) {
+    epicsThreadSleep(5.0);
+    fprintf(stderr, "gateway: orderly exit timed out\n");
+    std::_Exit(1);
+}
+
+static void signal_thread(void*) {
+    int sig = 0;
+    while (sigwait(&g_exitSignals, &sig) != 0) {}
+    fprintf(stderr, "\ngateway: signal %d, exiting\n", sig);
+    epicsThreadCreate("gateExitWatchdog", epicsThreadPriorityHigh,
+                      epicsThreadGetStackSize(epicsThreadStackSmall), exit_watchdog, NULL);
+    gate_exit(0);
+}
+#endif
+
+// gateway [startup-script]: like an IOC, runs the script (if given) and then reads commands from
+// stdin. So a script starting with "#!/path/to/gateway" (iocsh skips that line as a comment) can
+// be run directly, e.g. by procServ. Exiting -- `exit`, EOF on stdin, or a signal above -- ends
+// the process, which procServ then restarts.
+int main(int argc, char *argv[]) {
+#ifndef _WIN32
+    sigemptyset(&g_exitSignals);
+    sigaddset(&g_exitSignals, SIGTERM);
+    sigaddset(&g_exitSignals, SIGHUP);
+    sigaddset(&g_exitSignals, SIGINT);
+    pthread_sigmask(SIG_BLOCK, &g_exitSignals, NULL); // inherited by every thread created below
+    epicsThreadCreate("gateSignals", epicsThreadPriorityHigh,
+                      epicsThreadGetStackSize(epicsThreadStackSmall), signal_thread, NULL);
+#endif
+    gate_init(); rsrvIocRegister(); gateIocRegister();
+    // rsrv is only started by gateStart, once the servers (and so its interfaces) are known.
+    std::cout << "CA Gateway (rsrv-based): configure, then gateStart" << std::endl;
+    if (argc > 2) {
+        std::cerr << "Usage: " << argv[0] << " [startup-script]" << std::endl;
+        gate_exit(1);
+    }
+    if (argc == 2 && iocsh(argv[1]) != 0)
+        std::cerr << "gateway: startup script '" << argv[1] << "' failed" << std::endl;
+    iocsh(NULL);
+    gate_exit(0);
 }

@@ -1,0 +1,4 @@
+# Routes (p4p's pvlist dialect: whole-name regular expressions, the last match wins)
+EVALUATION ORDER ALLOW, DENY
+.*          ALLOW
+GW:.*       ALLOW

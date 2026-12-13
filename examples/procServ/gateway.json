@@ -1,0 +1,20 @@
+// CA Gateway configuration (p4p gateway schema), loaded by st.cmd.
+// Adjust addresses and names to your networks.
+{
+    "version": 2,
+    "clients": [
+        // Searches the IOC network
+        { "name": "ioc-net", "addrlist": "", "autoaddrlist": true }
+    ],
+    "servers": [
+        {
+            // Serves the client network on this interface
+            "name": "gw",
+            "clients": ["ioc-net"],
+            "interface": ["0.0.0.0"],
+            "statusprefix": "GW:",
+            "access": "gateway.acf",
+            "pvlist": "gateway.pvlist"
+        }
+    ]
+}
