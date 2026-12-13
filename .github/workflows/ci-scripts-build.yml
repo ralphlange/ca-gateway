@@ -189,8 +189,11 @@ jobs:
     - uses: actions/setup-python@v7
       with:
         python-version: "3.x"
-    - name: Install Sphinx
-      run: pip install -r documentation/requirements.txt
+    - name: Install Sphinx and Graphviz
+      run: |
+        sudo apt-get update
+        sudo apt-get -y install graphviz
+        pip install -r documentation/requirements.txt
     - name: Build the HTML site
       run: make -C documentation html
     - name: Archive the site

@@ -1,4 +1,5 @@
 # Minimal makefile for the Sphinx documentation (deliberately not part of the EPICS build).
+# Needs the Python packages in requirements.txt, and Graphviz's dot for the drawings.
 #
 #   make html       HTML site in build/html
 #   make latexpdf   PDF manual in build/latex (needs latexmk and a TeX distribution)

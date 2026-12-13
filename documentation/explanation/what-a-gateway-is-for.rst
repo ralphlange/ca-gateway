@@ -11,16 +11,56 @@ A gateway sits between the two sides.
 To the clients it is a Channel Access server, like an IOC;
 to the IOCs it is a Channel Access client, like any other.
 
-.. code-block:: text
+.. graph:: nogw
+   :caption: Channel Access connections without a gateway
 
-   clients              gateway                        IOCs
-   +-----+                                             +-----+
-   | OPI |---+    +------------------------+     +-----| IOC |
-   +-----+   +----| server          client |-----+     +-----+
-   +-----+   |    +------------------------+     |     +-----+
-   | OPI |---+                                   +-----| IOC |
-   +-----+                                             +-----+
-   office network                              machine network
+   rankdir="RL";
+   serv1 [shape=box,label="EPICS IOC"];
+   serv2 [shape=box,label="CA server"];
+   serv3 [shape=box,label="EPICS IOC"];
+   cli1 [shape=box,label="caget"];
+   cli2 [shape=box,label="CA client"];
+   serv1 -- cli1
+   serv2 -- cli1
+   serv3 -- cli1
+   serv1 -- cli2
+   serv2 -- cli2
+   serv3 -- cli2
+
+Without a gateway, ``M`` clients connect to ``N`` servers
+with ``M*N`` connections (TCP sockets).
+If all clients monitor the same PVs,
+each server sends the same updates ``M`` times.
+
+.. graph:: gwnames
+   :caption: Channel Access connections through a gateway
+
+   rankdir="RL";
+   serv1 [shape=box,label="EPICS IOC"];
+   serv2 [shape=box,label="CA server"];
+   serv3 [shape=box,label="EPICS IOC"];
+   subgraph clustergw {
+       label="Gateway\nProcess";
+       gwc [label="Gateway\nClient"];
+       gws [label="Gateway\nServer"];
+   }
+   cli1 [shape=box,label="caget"];
+   cli2 [shape=box,label="CA client"];
+
+   serv1 -- gwc;
+   serv2 -- gwc;
+   serv3 -- gwc;
+   gws -- cli1;
+   gws -- cli2;
+
+A gateway reduces the number of connections to ``M+N``:
+``M`` clients connect to the gateway's server on one side,
+and the gateway's client connects to ``N`` servers on the other.
+Each server sends an update once, to the gateway,
+which repeats it to each client.
+A gateway process can have several servers and clients,
+for example to connect several networks
+(see :doc:`../how-to/serve-several-networks`).
 
 Protecting the IOCs
 -------------------

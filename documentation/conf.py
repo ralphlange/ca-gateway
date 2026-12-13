@@ -15,7 +15,9 @@ release = "development"
 extensions = [
     "sphinx.ext.todo",
     "sphinx.ext.intersphinx",
+    "sphinx.ext.graphviz",  # drawings (.. graph::), as in p4p's documentation; needs Graphviz's dot
 ]
+graphviz_output_format = "svg"
 
 exclude_patterns = ["build", "Thumbs.db", ".DS_Store"]
 

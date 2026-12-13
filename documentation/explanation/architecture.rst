@@ -26,23 +26,18 @@ and benefits from the maintenance of the IOC's server.
 The layers
 ----------
 
-.. code-block:: text
+.. graph:: layers
+   :caption: The layers of the gateway
 
-                    Channel Access clients
-                              |
-   +--------------------------+---------------------------+
-   | rsrv (copy of EPICS Base's server)                   |  protocol, connections,
-   |                                                      |  access security
-   +------------------------------------------------------+
-   | database shim                                        |  what rsrv calls "the database"
-   +------------------------------------------------------+
-   | gateway logic                                        |  servers, routes, channels,
-   |                                                      |  cache, queues
-   +------------------------------------------------------+
-   | Channel Access client library (libca)                |  one context per client
-   +--------------------------+---------------------------+
-                              |
-                            IOCs
+   rankdir="TB";
+   node [shape=box,width=4];
+   clients [shape=plaintext,label="Channel Access clients"];
+   rsrv [label="rsrv (copy of EPICS Base's server)\nprotocol, connections, access security"];
+   shim [label="database shim\nwhat rsrv calls \"the database\""];
+   logic [label="gateway logic\nservers, routes, channels, cache, queues"];
+   libca [label="Channel Access client library (libca)\none context per client"];
+   iocs [shape=plaintext,label="IOCs"];
+   clients -- rsrv -- shim -- logic -- libca -- iocs;
 
 rsrv
    A copy of the server of EPICS Base 7.0,

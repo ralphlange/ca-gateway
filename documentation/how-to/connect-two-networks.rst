@@ -20,6 +20,20 @@ The example host has two network interfaces:
      - 192.168.10.0/24
      - 192.168.10.5
 
+.. graph:: gwnet
+   :caption: Example: a multi-homed host for a gateway
+
+   rankdir="LR";
+   serv [shape=box,label="EPICS IOC\n10.0.2.17"];
+   cli  [shape=box,label="CA client\n192.168.10.78"];
+   subgraph clustergw {
+       label="Gateway\nHost";
+       nic2 [shape=cds,label="NIC 192.168.10.5",orientation=180];
+       nic1 [shape=cds,label="NIC 10.0.0.5"];
+   }
+   cli -- nic2;
+   nic1 -- serv;
+
 Configure the gateway
 ---------------------
 

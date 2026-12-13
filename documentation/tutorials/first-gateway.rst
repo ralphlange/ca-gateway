@@ -7,11 +7,20 @@ In this lesson you build the gateway, start a small IOC, put the gateway in fron
 
 At the end you will have this setup, all on your computer:
 
-.. code-block:: text
+.. graph:: tutorial
+   :caption: The tutorial setup, all on one computer
 
-   caget / camonitor / caput             gateway                     softIoc
-   (searches 127.0.0.1:5070)  ---->  server "gw"                 (port 5064)
-                                     127.0.0.1:5070  ---- client "ioc" ---->
+   rankdir="LR";
+   cli [shape=box,label="caget / camonitor / caput\n(search 127.0.0.1:5070)"];
+   subgraph clustergw {
+       label="Gateway";
+       gws [label="Server \"gw\"\n127.0.0.1:5070"];
+       gwc [label="Client \"ioc\""];
+   }
+   ioc [shape=box,label="softIoc\nport 5064"];
+   cli -- gws;
+   gws -- gwc [style=invis];
+   gwc -- ioc;
 
 The IOC uses the standard Channel Access port 5064.
 The gateway serves its clients on port 5070, so that you can tell the two apart:
