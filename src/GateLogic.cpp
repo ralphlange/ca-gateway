@@ -411,6 +411,7 @@ struct GateStatEntry {
     bool isDouble = false; // false: DBF_LONG counter; true: DBF_DOUBLE rate (Hz or bytes/sec)
     std::string units;     // only consulted for GR_*/CTRL_* requests of a rate entry
     short precision = 0;   // ditto
+    std::string asg;       // the access security group of asMember
     ASMEMBERPVT asMember = NULL;
     double lastValue = -1;
     // The servers this entry is visible on (gateInitStats/"statusprefix" per server; several
@@ -1975,9 +1976,21 @@ void gate_channel_claim(void* handle) {
     notify_stats_changed();
 }
 
+// A view or statistics entry made while access security was inactive has no asLib member
+// (asAddMember() makes none then); it gets one here, once access security is active. Without it,
+// asAddClient() fails, and rsrv refuses the claim and drops the client's circuit.
 void* gate_get_as_member(void* handle) {
-    if (is_stat_handle(handle)) return (void*)((GateStatEntry*)handle)->asMember;
-    return (void*)((GateView*)handle)->asMember;
+    static std::mutex mtx;
+    bool stat = is_stat_handle(handle);
+    ASMEMBERPVT* member = stat ? &((GateStatEntry*)handle)->asMember : &((GateView*)handle)->asMember;
+    const std::string& asg = stat ? ((GateStatEntry*)handle)->asg : ((GateView*)handle)->asg;
+    std::lock_guard<std::mutex> lock(mtx);
+    if (!*member && asActive) {
+        long status = asAddMember(member, asg.c_str());
+        if (status && status != S_asLib_asNotActive)
+            errlogPrintf("gateway: asAddMember(as_group='%s') failed (status=%ld)\n", asg.c_str(), status);
+    }
+    return (void*)*member;
 }
 
 // Whether downstream clients may write a channel: never for statistics PVs, nor with the
@@ -2757,6 +2770,7 @@ extern "C++" bool gate_init_stats(const std::string& server, const std::string& 
         entry->units = units;
         entry->precision = precision;
         entry->servers.insert(srv);
+        entry->asg = ag;
         long as_status = asAddMember(&entry->asMember, ag.c_str());
         if (as_status && as_status != S_asLib_asNotActive)
             errlogPrintf("gateInitStats: asAddMember('%s', as_group='%s') failed (status=%ld)\n",
@@ -2833,13 +2847,20 @@ void gate_init_stats_cmd(const char* server, const char* prefix, const char* as_
 // vendored, unmodified rsrv/asLib code, already wired to GateView::asMember via
 // asDbGetMemberPvt() in gateShim.c) short-circuit to "allow everything" (see CLAUDE.md).
 // asLib is process-wide, so there is one ACF for all servers.
+//
+// The first file loaded while channels exist activates access security for them: their views
+// and statistics entries get their asLib members on their next use (gate_get_as_member()), and
+// rsrv adds the asLib clients of the downstream channels already claimed, as their claims
+// couldn't (rsrv_gate_as_activated(), a GATEWAY PATCH).
 extern "C++" bool gate_load_access_file(const std::string& filename, std::string& err) {
+    bool wasActive = asActive;
     long status = asInitFile(filename.c_str(), "");
     if (status) {
         err = "asInitFile('" + filename + "') failed (status=" + std::to_string(status) + ")";
         return false;
     }
     errlogPrintf("gateway: access security file '%s' loaded\n", filename.c_str());
+    if (!wasActive && asActive) rsrv_gate_as_activated();
     return true;
 }
 

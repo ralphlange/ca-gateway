@@ -119,6 +119,7 @@ Edit the file and load it again:
 
 The new rules apply at once, also to existing channels:
 clients see their access rights change.
+This holds for the first file loaded while the gateway runs, too.
 If the file has an error, the old rules stay in force.
 
 Routes can be added with ``gateAddPV``, ``gateAddDeny`` and ``gateLoadPVList``,

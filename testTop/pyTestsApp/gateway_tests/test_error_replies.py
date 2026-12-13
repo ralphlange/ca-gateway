@@ -77,6 +77,12 @@ class RawCaClient:
     def close(self):
         self.sock.close()
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
     def send(self, cmd: int, payload: bytes = b"", dtype: int = 0, count: int = 0,
              p1: int = 0, p2: int = 0):
         self.sock.sendall(struct.pack(">HHHHII", cmd, len(payload), dtype, count, p1, p2) + payload)
@@ -89,6 +95,11 @@ class RawCaClient:
                 raise ConnectionError("the gateway closed the circuit")
             data += chunk
         return data
+
+    def receive_any(self) -> Tuple[Tuple[int, ...], bytes]:
+        """The next message (header fields, payload), within the socket's timeout."""
+        header = struct.unpack(">HHHHII", self._recv_exactly(16))
+        return header, self._recv_exactly(header[1])
 
     def receive(self, cmd: int, timeout: float = 10.0) -> Tuple[Tuple[int, ...], bytes]:
         """The next message with command ``cmd`` (header fields, payload); skips others."""

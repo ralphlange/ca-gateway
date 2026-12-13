@@ -122,6 +122,9 @@ int gate_dbchannel_on_upstream(struct dbChannel* chan, void* upstream);
 // sequence so clients search for their disconnected channels at once (online_notify.c).
 void rsrv_gate_disconnect_channels(int (*match)(struct dbChannel*, void*), void* arg);
 void rsrv_gate_beacon_anomaly(void);
+// GATEWAY PATCH (camessage.c): access security was just activated; add the asLib clients of the
+// downstream channels claimed before, each on its client's own thread.
+void rsrv_gate_as_activated(void);
 // Configures caPutLog network put-logging (see GateLogic.cpp for the full design comment on
 // why this bypasses caPutLogAsInit()/the caPutLog module's own convenience entry points).
 // config: -1 (none/disable) / 0 (on-change) / 1 (log all) / 2 (log all, no same-PV filtering) --

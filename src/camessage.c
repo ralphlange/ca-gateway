@@ -2118,6 +2118,77 @@ void rsrv_gate_disconnect_channels ( int (*match)(struct dbChannel *, void *), v
     UNLOCK_CLIENTQ;
 }
 
+/* GATEWAY PATCH: access security has just been activated (the first ACF loaded at run time).
+ * Channels claimed before have no asLib client (see server.h); each client's own thread adds
+ * them in rsrv_gate_client_work(), as claim_ciu() would have, which also sends the client its
+ * new access rights. */
+void rsrv_gate_as_activated ( void )
+{
+    struct client *client;
+
+    if ( !clientQlock ) {
+        return;
+    }
+    LOCK_CLIENTQ;
+    for ( client = (struct client *) ellFirst ( &clientQ ); client;
+            client = (struct client *) ellNext ( &client->node ) ) {
+        if ( client->proto != IPPROTO_TCP || !client->chanListLock ) {
+            continue;
+        }
+        epicsMutexMustLock ( client->chanListLock );
+        client->gateAsFixup = 1;
+        client->gateWork = 1;
+        epicsMutexUnlock ( client->chanListLock );
+    }
+    UNLOCK_CLIENTQ;
+}
+
+static void rsrv_gate_as_fixup ( struct client *client )
+{
+    ELLLIST *list[] = {&client->chanList, &client->chanPendingUpdateARList};
+    struct channel_in_use **todo = NULL;
+    size_t n = 0, cap = 0, i, k;
+
+    epicsMutexMustLock ( client->chanListLock );
+    client->gateAsFixup = 0;
+    for ( i = 0; i < NELEMENTS(list); i++ ) {
+        struct channel_in_use *pciu = (struct channel_in_use *) ellFirst ( list[i] );
+        for ( ; pciu; pciu = (struct channel_in_use *) ellNext ( &pciu->node ) ) {
+            if ( pciu->asClientPVT ) {
+                continue;
+            }
+            if ( n == cap ) {
+                size_t ncap = cap ? 2 * cap : 16;
+                struct channel_in_use **t = realloc ( todo, ncap * sizeof(*todo) );
+                if ( !t ) {
+                    client->gateAsFixup = 1; /* try again later */
+                    client->gateWork = 1;
+                    break;
+                }
+                todo = t;
+                cap = ncap;
+            }
+            todo[n++] = pciu;
+        }
+    }
+    epicsMutexUnlock ( client->chanListLock );
+
+    /* Only this thread destroys channels, so they stay valid here. */
+    for ( k = 0; k < n; k++ ) {
+        struct channel_in_use *pciu = todo[k];
+        long status = asAddClient ( &pciu->asClientPVT, asDbGetMemberPvt ( pciu->dbch ),
+            asDbGetAsl ( pciu->dbch ), client->pUserName ? client->pUserName : "",
+            client->pHostName ? client->pHostName : "" );
+        if ( status ) {
+            errMessage ( status, dbChannelName ( pciu->dbch ) );
+            continue;
+        }
+        asPutClientPvt ( pciu->asClientPVT, pciu );
+        asRegisterClientCallback ( pciu->asClientPVT, casAccessRightsCB );
+    }
+    free ( todo );
+}
+
 static void rsrv_gate_cancel_io ( struct client *client, struct channel_in_use *pciu )
 {
     struct event_ext *pevext;
@@ -2148,6 +2219,9 @@ void rsrv_gate_client_work ( struct client *client )
     epicsTimeStamp now;
     int more = 0;
 
+    if ( client->gateAsFixup ) {
+        rsrv_gate_as_fixup ( client );
+    }
     epicsTimeGetCurrent ( &now );
     epicsMutexMustLock ( client->chanListLock );
     for ( i = 0; i < NELEMENTS(list); i++ ) {
@@ -2196,7 +2270,7 @@ void rsrv_gate_client_work ( struct client *client )
             pciu = next;
         }
     }
-    client->gateWork = more;
+    client->gateWork = more || client->gateAsFixup;
     epicsMutexUnlock ( client->chanListLock );
 
     for ( k = 0; k < n; k++ ) {
@@ -2827,4 +2901,11 @@ int rsrvCheckPut (const struct channel_in_use *pciu)
     else {
         return asCheckPut (pciu->asClientPVT);
     }
+}
+
+/* GATEWAY PATCH: asRemoveClient() for channels that may have no asLib client, see server.h */
+#undef asRemoveClient
+long rsrvGateAsRemoveClient(ASCLIENTPVT *pasClientPvt)
+{
+    return *pasClientPvt ? asRemoveClient(pasClientPvt) : 0;
 }

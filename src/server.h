@@ -109,6 +109,9 @@ typedef struct client {
    * on this client's thread (camessage.c). Guarded by chanListLock; camsgtask() reads it
    * without, as a hint. */
   int gateWork;
+  /* GATEWAY PATCH: access security became active (rsrv_gate_as_activated()): add the asLib
+   * clients of channels claimed before, in rsrv_gate_client_work(). Guarded by chanListLock. */
+  char gateAsFixup;
 } client;
 
 /* Channel state shows which struct client list a
@@ -266,6 +269,24 @@ void rsrvFreePutNotify ( struct client *pClient,
                         struct rsrv_put_notify *pNotify );
 /* GATEWAY PATCH: see camessage.c */
 void rsrv_gate_client_work ( struct client *client );
+
+/* GATEWAY PATCH: a channel claimed while access security was inactive has no asLib client
+ * (asAddClient() leaves it NULL), until rsrv_gate_client_work() adds one once access security
+ * has been activated at run time (gateLoadAccess). Until then it gets no access, rather than
+ * the NULL dereference of asLib's macros, and removing its non-existent client is no error. */
+#undef asCheckGet
+#undef asCheckPut
+#undef asTrapWriteWithData
+#define asCheckGet(asClientPvt) \
+    (!asActive || ((asClientPvt) && (asClientPvt)->access >= asREAD))
+#define asCheckPut(asClientPvt) \
+    (!asActive || ((asClientPvt) && (asClientPvt)->access >= asWRITE))
+#define asTrapWriteWithData(asClientPvt, user, host, addr, type, count, data) \
+    ((asActive && (asClientPvt) && (asClientPvt)->trapMask) \
+    ? asTrapWriteBeforeWithData((user), (host), (addr), (type), (count), (data)) \
+    : 0)
+long rsrvGateAsRemoveClient(ASCLIENTPVT *pasClientPvt); /* camessage.c */
+#define asRemoveClient rsrvGateAsRemoveClient
 void initializePutNotifyFreeList (void);
 unsigned rsrvSizeOfPutNotify ( struct rsrv_put_notify *pNotify );
 

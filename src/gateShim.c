@@ -105,6 +105,10 @@ long dbNameToAddr(const char *pname, struct dbAddr *paddr) {
     gh = gate_create_channel_for_client(pname, local, localPort, peer);
     if (!gh) return -1;
     gate_wait_channel_ready(gh);
+    if (gate_native_ca_type(gh) < 0) { /* not connected: see dbChannel_create() */
+        gate_cancel_claim(gh);
+        return -1;
+    }
     gate_fill_addr(paddr, gh);
     gate_cancel_claim(gh); /* a dbAddr holds no claim (and rsrv doesn't use this) */
     return 0;
@@ -121,6 +125,14 @@ struct dbChannel * dbChannel_create(const char *name) {
      * gate_wait_channel_ready() waits for. */
     gate_channel_claim(gh);
     gate_wait_channel_ready(gh);
+    /* Still not connected (the wait timed out, or the upstream channel went away after the
+     * search): refuse the claim. Its native type and element count are fixed once the client
+     * is told, so it would stay a scalar DBR_DOUBLE whatever the PV is; refused, the client
+     * searches again, and the search is answered once the upstream channel is connected. */
+    if (gate_native_ca_type(gh) < 0) {
+        gate_delete_channel(gh);
+        return NULL;
+    }
     struct dbChannelGate *gchan = (struct dbChannelGate *)calloc(1, sizeof(struct dbChannelGate));
     gchan->gateHandle = gh;
     strncpy(gchan->name, name, sizeof(gchan->name)-1);

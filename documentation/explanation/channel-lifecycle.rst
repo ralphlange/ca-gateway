@@ -78,8 +78,13 @@ So the first read of a client gets real data,
 including all properties,
 even right after the gateway connected to the PV.
 
-If the wait times out (for example because the IOC went away in between),
-the client's channel connects anyway,
+If the PV still isn't connected after the wait
+(for example because the IOC went away in between),
+the gateway refuses the channel,
+and the client searches for it again.
+(Granted, it would keep the type and size the gateway had to assume.)
+If the PV is connected but its first updates haven't arrived,
+the client's channel connects,
 and reads fail until data arrives.
 
 Reading and monitoring
