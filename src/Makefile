@@ -32,6 +32,9 @@ gateway_SYS_LIBS += pcre2-8
 # (GateMain.cpp) but just report the feature isn't built in (see GateLogic.cpp).
 ifdef CAPUTLOG
 USR_CPPFLAGS += -DWITH_CAPUTLOG
+# caPutLog < 4.2 sizes LOGDATA's array storage by this macro (>= 4.2 ignores it).
+# As no caPutLog library is linked, there is no layout to match: always enable it.
+USR_CPPFLAGS += -DJSON_AND_ARRAYS_SUPPORTED=1
 endif
 
 # Only for static builds:
