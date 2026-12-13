@@ -43,12 +43,53 @@ jobs:
       matrix:
         # Job names also name artifacts, character limitations apply
         include:
-          - os: ubuntu-24.04
+          - os: ubuntu-26.04
             cmp: gcc
             configuration: static
             extra: "CMD_CXXFLAGS=-std=c++11"
             set: "base-7.0"
-            name: "B-7.0 Ub-24 gcc-13 C++11, static"
+            name: "B-7.0 Ub-26 gcc-15 C++11, static"
+
+          - os: ubuntu-26.04
+            cmp: gcc
+            configuration: default
+            set: "base-7.0"
+            name: "B-7.0 Ub-26 gcc-15"
+
+          - os: ubuntu-26.04
+            cmp: gcc
+            configuration: static
+            set: "base-7.0"
+            name: "B-7.0 Ub-26 gcc-15, static"
+
+          - os: ubuntu-26.04
+            cmp: clang
+            configuration: default
+            set: "base-7.0"
+            name: "B-7.0 Ub-26 clang-21"
+
+          # Gateway built with AddressSanitizer (dependencies uninstrumented)
+          - os: ubuntu-26.04
+            cmp: gcc
+            configuration: default
+            extra: "'CMD_CFLAGS=-fsanitize=address -fno-omit-frame-pointer' 'CMD_CXXFLAGS=-fsanitize=address -fno-omit-frame-pointer' CMD_LDFLAGS=-fsanitize=address"
+            asan_options: "detect_leaks=0"
+            set: "base-7.0"
+            name: "B-7.0 Ub-26 gcc-15 ASan"
+
+          - os: ubuntu-26.04
+            cmp: clang
+            configuration: default
+            extra: "CMD_CXXFLAGS=-std=c++11"
+            set: "base-7.0"
+            name: "B-7.0 Ub-26 clang-21 C++11"
+
+          # caPutLog < 4.2 (LOGDATA array storage depends on JSON_AND_ARRAYS_SUPPORTED)
+          - os: ubuntu-26.04
+            cmp: gcc
+            configuration: default
+            set: "base-7.0-caputlog-4.1"
+            name: "B-7.0 Ub-26 gcc-15 caPutLog-4.1"
 
           - os: ubuntu-24.04
             cmp: gcc
@@ -61,35 +102,6 @@ jobs:
             configuration: static
             set: "base-7.0"
             name: "B-7.0 Ub-24 gcc-13, static"
-
-          - os: ubuntu-24.04
-            cmp: clang
-            configuration: default
-            set: "base-7.0"
-            name: "B-7.0 Ub-24 clang-18"
-
-          # Gateway built with AddressSanitizer (dependencies uninstrumented)
-          - os: ubuntu-24.04
-            cmp: gcc
-            configuration: default
-            extra: "'CMD_CFLAGS=-fsanitize=address -fno-omit-frame-pointer' 'CMD_CXXFLAGS=-fsanitize=address -fno-omit-frame-pointer' CMD_LDFLAGS=-fsanitize=address"
-            asan_options: "detect_leaks=0"
-            set: "base-7.0"
-            name: "B-7.0 Ub-24 gcc-13 ASan"
-
-          - os: ubuntu-24.04
-            cmp: clang
-            configuration: default
-            extra: "CMD_CXXFLAGS=-std=c++11"
-            set: "base-7.0"
-            name: "B-7.0 Ub-24 clang-18 C++11"
-
-          # caPutLog < 4.2 (LOGDATA array storage depends on JSON_AND_ARRAYS_SUPPORTED)
-          - os: ubuntu-24.04
-            cmp: gcc
-            configuration: default
-            set: "base-7.0-caputlog-4.1"
-            name: "B-7.0 Ub-24 gcc-13 caPutLog-4.1"
 
 # MacOS and Windows builds need regex library
 #          - os: macos-latest
@@ -136,7 +148,7 @@ jobs:
     - name: Install Python test dependencies with pip
       run: |
         pip install --break-system-packages pytest pytest-tap pyepics caproto
-      if: matrix.os == 'ubuntu-24.04'
+      if: matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-26.04'
     - name: Install Python test dependencies with pip
       run: |
         pip install pytest pytest-tap pyepics caproto
@@ -164,3 +176,50 @@ jobs:
           testTop/pyTestsApp/O.*/*.xml
           test-summary.md
       if: always()
+
+  # Documentation (Sphinx, documentation/): HTML site, kept as a tar artifact, and deployed to
+  # GitHub Pages on pushes to the default branch or to reimplement-using-rsrv.
+  # (Needs Settings -> Pages -> Source "GitHub Actions", and the github-pages environment
+  # allowing that branch.)
+  docs:
+    name: Documentation
+    runs-on: ubuntu-26.04
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.x"
+    - name: Install Sphinx
+      run: pip install -r documentation/requirements.txt
+    - name: Build the HTML site
+      run: make -C documentation html
+    - name: Archive the site
+      run: tar -C documentation/build/html -czf ca-gateway-documentation.tar.gz .
+    - name: Upload the site archive
+      uses: actions/upload-artifact@v7
+      with:
+        path: ca-gateway-documentation.tar.gz
+        archive: false
+    - name: Upload the site for GitHub Pages
+      uses: actions/upload-pages-artifact@v5
+      with:
+        path: documentation/build/html
+      if: github.event_name == 'push' && (github.ref_name == github.event.repository.default_branch || github.ref_name == 'reimplement-using-rsrv')
+
+  pages:
+    name: Deploy to GitHub Pages
+    needs: docs
+    if: github.event_name == 'push' && (github.ref_name == github.event.repository.default_branch || github.ref_name == 'reimplement-using-rsrv')
+    runs-on: ubuntu-26.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+    - id: deployment
+      uses: actions/deploy-pages@v5
