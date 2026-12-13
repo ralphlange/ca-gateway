@@ -10,6 +10,7 @@
  * exactly. The delivery and flow-control tests at the end do start a reader.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <string>
@@ -151,19 +152,17 @@ void testUnlimited() {
 }
 
 void testElementLimitDropOldest() {
-    testDiag("--- element limit, policy=oldest ---");
+    testDiag("--- element limit, policy=oldest, one subscription ---");
     GateClientQueue* q = fresh_queue();
     set_limits(3, 0, GATE_Q_DROP_OLDEST);
 
-    int id[5];
-    for (int i = 0; i < 5; i++) push(q, 8, NULL, &id[i]);
+    int owner, id[5];
+    for (int i = 0; i < 5; i++) push(q, 8, &owner, &id[i]);
 
     testOk(depth(q) == 3, "capped at 3 entries (got %zu)", depth(q));
     testOk(g_qDroppedOldest.load() == 2, "2 dropped as oldest (got %llu)", g_qDroppedOldest.load());
     testOk(g_qDroppedNewest.load() == 0, "none dropped as newest");
-
-    // Dropping the oldest must keep the *newest* data -- that is the whole point of the
-    // policy for a lagging client.
+    // A lagging client gets the subscription's most recent updates.
     std::vector<void*> c = contents(q);
     testOk(c.size() == 3 && c[0] == &id[2] && c[1] == &id[3] && c[2] == &id[4],
            "the three newest entries survived");
@@ -172,85 +171,122 @@ void testElementLimitDropOldest() {
 }
 
 void testElementLimitDropNewest() {
-    testDiag("--- element limit, policy=newest ---");
+    testDiag("--- element limit, policy=newest, one subscription ---");
     GateClientQueue* q = fresh_queue();
     set_limits(3, 0, GATE_Q_DROP_NEWEST);
 
-    int id[5];
-    for (int i = 0; i < 5; i++) push(q, 8, NULL, &id[i]);
+    int owner, id[5];
+    for (int i = 0; i < 5; i++) push(q, 8, &owner, &id[i]);
 
     testOk(depth(q) == 3, "capped at 3 entries (got %zu)", depth(q));
     testOk(g_qDroppedNewest.load() == 2, "2 dropped as newest (got %llu)", g_qDroppedNewest.load());
     testOk(g_qDroppedOldest.load() == 0, "none dropped as oldest");
-
+    // The oldest entries stay, but the latest value replaces the newest queued one.
     std::vector<void*> c = contents(q);
-    testOk(c.size() == 3 && c[0] == &id[0] && c[1] == &id[1] && c[2] == &id[2],
-           "the three oldest entries survived");
+    testOk(c.size() == 3 && c[0] == &id[0] && c[1] == &id[1] && c[2] == &id[4],
+           "the two oldest entries and the latest value survived");
     gate_queue_destroy(q);
 }
 
 void testByteLimitDropOldest() {
-    testDiag("--- byte limit, policy=oldest ---");
+    testDiag("--- byte limit, policy=oldest, one subscription ---");
     GateClientQueue* q = fresh_queue();
     set_limits(0, 100, GATE_Q_DROP_OLDEST);
 
-    int id[4];
-    for (int i = 0; i < 4; i++) push(q, 40, NULL, &id[i]);   // 40+40 fits; the 3rd forces eviction
+    int owner, id[4];
+    for (int i = 0; i < 4; i++) push(q, 40, &owner, &id[i]);   // 40+40 fits; the 3rd overflows
 
     testOk(q->bytes <= 100, "bytes stay within the 100-byte cap (got %zu)", q->bytes);
     testOk(depth(q) == 2, "two 40-byte entries fit (got %zu)", depth(q));
-    testOk(g_qDroppedOldest.load() == 2, "2 evicted from the front (got %llu)",
-           g_qDroppedOldest.load());
+    testOk(g_qDroppedOldest.load() == 2, "2 dropped as oldest (got %llu)", g_qDroppedOldest.load());
     std::vector<void*> c = contents(q);
     testOk(c.size() == 2 && c[0] == &id[2] && c[1] == &id[3], "newest two survived");
     gate_queue_destroy(q);
 }
 
 void testByteLimitDropNewest() {
-    testDiag("--- byte limit, policy=newest ---");
+    testDiag("--- byte limit, policy=newest, one subscription ---");
     GateClientQueue* q = fresh_queue();
     set_limits(0, 100, GATE_Q_DROP_NEWEST);
 
-    for (int i = 0; i < 4; i++) push(q, 40);
+    int owner, id[4];
+    for (int i = 0; i < 4; i++) push(q, 40, &owner, &id[i]);
 
     testOk(depth(q) == 2, "two 40-byte entries fit (got %zu)", depth(q));
     testOk(q->bytes == 80, "bytes = 80 (got %zu)", q->bytes);
-    testOk(g_qDroppedNewest.load() == 2, "2 incoming rejected (got %llu)",
-           g_qDroppedNewest.load());
+    testOk(g_qDroppedNewest.load() == 2, "2 dropped as newest (got %llu)", g_qDroppedNewest.load());
+    std::vector<void*> c = contents(q);
+    testOk(c.size() == 2 && c[0] == &id[0] && c[1] == &id[3], "oldest entry and latest value survived");
+    gate_queue_destroy(q);
+}
+
+void testOverflowKeepsEachLatest() {
+    testDiag("--- overflow keeps every subscription's latest value ---");
+    // A fast subscription fills the queue; a slow one's single update must not be lost.
+    for (int policy = GATE_Q_DROP_OLDEST; policy <= GATE_Q_DROP_NEWEST; policy++) {
+        const char* name = policy == GATE_Q_DROP_OLDEST ? "oldest" : "newest";
+        GateClientQueue* q = fresh_queue();
+        set_limits(3, 0, policy);
+        int fast, slow, f[6], s0;
+        for (int i = 0; i < 3; i++) push(q, 8, &fast, &f[i]);
+        push(q, 8, &slow, &s0);   // makes room by dropping the fast one's oldest entry
+        for (int i = 3; i < 6; i++) push(q, 8, &fast, &f[i]);
+
+        std::vector<void*> c = contents(q);
+        testOk(depth(q) == 3, "%s: capped at 3 entries (got %zu)", name, depth(q));
+        testOk(std::count(c.begin(), c.end(), (void*)&s0) == 1,
+               "%s: the slow subscription's update survived", name);
+        testOk(!c.empty() && std::find(c.begin(), c.end(), (void*)&f[5]) != c.end(),
+               "%s: the fast subscription's latest update is queued", name);
+        gate_queue_destroy(q);
+    }
+}
+
+void testOverflowAdmitsBeyondLimit() {
+    testDiag("--- with nothing superseded, an update is admitted beyond the limit ---");
+    GateClientQueue* q = fresh_queue();
+    set_limits(2, 0, GATE_Q_DROP_OLDEST);
+    int a, b, c, ida, idb, idc, ida2;
+    push(q, 8, &a, &ida);
+    push(q, 8, &b, &idb);
+    push(q, 8, &c, &idc);   // three subscriptions, one entry each: none may be dropped
+    testOk(depth(q) == 3, "third subscription admitted beyond the limit (got %zu)", depth(q));
+    testOk(g_qDroppedOldest.load() == 0 && g_qDroppedNewest.load() == 0, "nothing dropped");
+    push(q, 8, &a, &ida2);  // a's update replaces its queued value
+    std::vector<void*> v = contents(q);
+    testOk(v.size() == 3 && v[0] == &idb && v[1] == &idc && v[2] == &ida2,
+           "a's newer value replaced its older one (got %zu entries)", v.size());
     gate_queue_destroy(q);
 }
 
 void testOversizedEntry() {
     testDiag("--- a single entry larger than the byte cap ---");
-    // Documented behaviour: under drop-oldest an oversized entry is still admitted once the
-    // queue is empty, because dropping it outright would mean that PV could never reach this
-    // client at all. Under drop-newest it is simply rejected.
-    GateClientQueue* q = fresh_queue();
-    set_limits(0, 10, GATE_Q_DROP_OLDEST);
-    push(q, 40);
-    testOk(depth(q) == 1, "oversized entry admitted under drop-oldest (got %zu)", depth(q));
-    testOk(g_qDroppedOldest.load() == 0, "and nothing counted as dropped");
-    gate_queue_destroy(q);
-
-    q = fresh_queue();
-    set_limits(0, 10, GATE_Q_DROP_NEWEST);
-    push(q, 40);
-    testOk(depth(q) == 0, "oversized entry rejected under drop-newest (got %zu)", depth(q));
-    testOk(g_qDroppedNewest.load() == 1, "and counted as dropped (got %llu)",
-           g_qDroppedNewest.load());
-    gate_queue_destroy(q);
+    // Admitted under either policy: dropping it would mean that PV could never reach this
+    // client at all.
+    for (int policy = GATE_Q_DROP_OLDEST; policy <= GATE_Q_DROP_NEWEST; policy++) {
+        GateClientQueue* q = fresh_queue();
+        set_limits(0, 10, policy);
+        int owner;
+        push(q, 40, &owner);
+        testOk(depth(q) == 1, "oversized entry admitted under drop-%s (got %zu)",
+               policy == GATE_Q_DROP_OLDEST ? "oldest" : "newest", depth(q));
+        testOk(g_qDroppedOldest.load() == 0 && g_qDroppedNewest.load() == 0,
+               "and nothing counted as dropped");
+        gate_queue_destroy(q);
+    }
 }
 
 void testLimitsAppliedLive() {
     testDiag("--- limit changes apply to an existing queue ---");
     GateClientQueue* q = fresh_queue();
     set_limits(0, 0, GATE_Q_DROP_OLDEST);
-    for (int i = 0; i < 5; i++) push(q, 8);
+    int owner;
+    for (int i = 0; i < 5; i++) push(q, 8, &owner);
     testOk(depth(q) == 5, "5 queued while unlimited (got %zu)", depth(q));
 
     // Tightening the cap does not retroactively trim, but the next push enforces it.
     set_limits(3, 0, GATE_Q_DROP_OLDEST);
-    push(q, 8);
+    push(q, 8, &owner);
     testOk(depth(q) == 3, "next push enforces the new cap (got %zu)", depth(q));
     gate_queue_destroy(q);
 }
@@ -358,7 +394,7 @@ void testPayloadLifetime() {
 
 MAIN(gateQueueTest)
 {
-    testPlan(51);
+    testPlan(61);
 
     testPushAccounting();
     testUnlimited();
@@ -366,6 +402,8 @@ MAIN(gateQueueTest)
     testElementLimitDropNewest();
     testByteLimitDropOldest();
     testByteLimitDropNewest();
+    testOverflowKeepsEachLatest();
+    testOverflowAdmitsBeyondLimit();
     testOversizedEntry();
     testLimitsAppliedLive();
     testPurgeOwner();

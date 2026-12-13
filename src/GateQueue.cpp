@@ -36,56 +36,100 @@ static void gate_bump_high(std::atomic<long long>& high, long long v) {
 std::set<GateClientQueue*> g_queues;
 std::mutex g_queuesMutex;
 
-// Discards `it` (caller holds q->mtx), keeping the byte/depth accounting straight.
+// Discards `it` (caller holds q->mtx), keeping the byte/depth/pending accounting straight.
 static std::deque<GateClientQueue::Entry>::iterator
 gate_queue_erase_locked(GateClientQueue* q, std::deque<GateClientQueue::Entry>::iterator it) {
     q->bytes -= it->bytes;
     g_qBytes.fetch_sub((long long)it->bytes, std::memory_order_relaxed);
     g_qDepth.fetch_sub(1, std::memory_order_relaxed);
+    auto p = q->pending.find(it->owner);
+    if (p != q->pending.end() && --p->second == 0) q->pending.erase(p);
     return q->q.erase(it);
 }
 
+// The oldest queued entry that a later entry of the same subscription supersedes, or end().
+// (Scanning from the front, the first entry whose owner has more than one queued is the
+// oldest of that owner's, so not its latest.) Caller holds q->mtx.
+static std::deque<GateClientQueue::Entry>::iterator
+gate_queue_oldest_superseded_locked(GateClientQueue* q) {
+    for (auto it = q->q.begin(); it != q->q.end(); ++it) {
+        auto p = q->pending.find(it->owner);
+        if (p != q->pending.end() && p->second > 1) return it;
+    }
+    return q->q.end();
+}
+
 // Hands one event to a downstream client's reader thread. Never blocks on that client's
-// socket -- that is the entire point (see GateClientQueue's comment).
+// socket -- that is the entire point (see GateClientQueue's comment). On overflow, only drops
+// values superseded by a later value of the same subscription, so every subscription's latest
+// value is eventually delivered -- see GateQueueOverflowPolicy.
 void gate_queue_push(GateClientQueue* q, GateClientQueue::Entry&& e) {
     size_t maxElems = g_queueMaxElements.load(std::memory_order_relaxed);
     size_t maxBytes = g_queueMaxBytes.load(std::memory_order_relaxed);
     int policy = g_queueOverflowPolicy.load(std::memory_order_relaxed);
+    bool appended = false;
     {
         std::lock_guard<std::mutex> lock(q->mtx);
         if (q->stop) return;
 
-        bool overElems = maxElems && q->q.size() + 1 > maxElems;
-        bool overBytes = maxBytes && q->bytes + e.bytes > maxBytes;
-        if (overElems || overBytes) {
-            if (policy == GATE_Q_DROP_NEWEST) {
+        auto over = [&](size_t adding, size_t addingBytes) {
+            return (maxElems && q->q.size() + adding > maxElems) ||
+                   (maxBytes && q->bytes + addingBytes > maxBytes);
+        };
+        bool merged = false;
+        if (over(1, e.bytes)) {
+            auto p = q->pending.find(e.owner);
+            if (p != q->pending.end() && policy == GATE_Q_DROP_NEWEST) {
+                // Replaces the subscription's newest queued entry, in its place.
+                auto it = q->q.end();
+                while (it != q->q.begin()) {
+                    --it;
+                    if (it->owner == e.owner) break;
+                }
+                q->bytes = q->bytes - it->bytes + e.bytes;
+                g_qBytes.fetch_add((long long)e.bytes - (long long)it->bytes, std::memory_order_relaxed);
+                *it = std::move(e);
+                merged = true;
                 q->droppedNewest++;
                 g_qDroppedNewest.fetch_add(1, std::memory_order_relaxed);
-                return;
+            } else if (p != q->pending.end()) {
+                // Drops the subscription's oldest queued entry; the update is appended below.
+                auto it = q->q.begin();
+                while (it->owner != e.owner) ++it;
+                gate_queue_erase_locked(q, it);
+                q->droppedOldest++;
+                g_qDroppedOldest.fetch_add(1, std::memory_order_relaxed);
             }
-            // GATE_Q_DROP_OLDEST: make room by evicting from the front. Stops if the queue
-            // empties (a single entry larger than maxBytes is still admitted -- dropping it
-            // outright would mean that PV could never be delivered to this client at all).
-            while (!q->q.empty() &&
-                   ((maxElems && q->q.size() + 1 > maxElems) ||
-                    (maxBytes && q->bytes + e.bytes > maxBytes))) {
-                gate_queue_erase_locked(q, q->q.begin());
+            // Still over (or a limit lowered meanwhile): drop superseded entries, oldest
+            // first. If there are none, the update is admitted beyond the limit: dropping it,
+            // or any other subscription's latest value, would leave a client with a stale one.
+            size_t adding = merged ? 0 : 1, addingBytes = merged ? 0 : e.bytes;
+            while (over(adding, addingBytes)) {
+                auto it = gate_queue_oldest_superseded_locked(q);
+                if (it == q->q.end()) break;
+                gate_queue_erase_locked(q, it);
                 q->droppedOldest++;
                 g_qDroppedOldest.fetch_add(1, std::memory_order_relaxed);
             }
         }
-
-        q->bytes += e.bytes;
-        q->q.push_back(std::move(e));
+        if (!merged) {
+            q->bytes += e.bytes;
+            q->pending[e.owner]++;
+            q->q.push_back(std::move(e));
+            appended = true;
+        }
         q->pushed++;
         if (q->q.size() > q->depthHigh) q->depthHigh = q->q.size();
         if (q->bytes > q->bytesHigh) q->bytesHigh = q->bytes;
     }
-    long long depth = g_qDepth.fetch_add(1, std::memory_order_relaxed) + 1;
-    long long bytes = g_qBytes.fetch_add((long long)e.bytes, std::memory_order_relaxed) + (long long)e.bytes;
+    if (appended) {
+        long long depth = g_qDepth.fetch_add(1, std::memory_order_relaxed) + 1;
+        gate_bump_high(g_qDepthHigh, depth);
+    }
+    gate_bump_high(g_qBytesHigh, g_qBytes.fetch_add((long long)(appended ? e.bytes : 0),
+                                                    std::memory_order_relaxed) +
+                                     (long long)(appended ? e.bytes : 0));
     g_qPushed.fetch_add(1, std::memory_order_relaxed);
-    gate_bump_high(g_qDepthHigh, depth);
-    gate_bump_high(g_qBytesHigh, bytes);
     q->cv.notify_one();
 }
 
@@ -197,8 +241,9 @@ void gate_queue_set_flow_ctrl(void* handle, int on) {
 
 // gateSetQueueLimits <maxElements> <maxBytes> <policy>: bounds each downstream client's
 // delivery queue (see GateClientQueue). Either limit may be 0 for "unlimited"; whichever is
-// reached first triggers `policy`, "oldest" (default -- evict the stalest queued update, so a
-// lagging client still converges on current values) or "newest" (reject the incoming update).
+// reached first triggers `policy`, "oldest" (default -- drop the subscription's oldest queued
+// update) or "newest" (the update replaces the subscription's newest queued one). Either way
+// only superseded values are dropped -- see GateQueueOverflowPolicy.
 // Applies to queues created afterwards *and* to existing ones, since both are read at push time.
 void gate_set_queue_limits_cmd(int maxElements, int maxBytes, const char* policy) {
     if (maxElements >= 0) g_queueMaxElements = (size_t)maxElements;

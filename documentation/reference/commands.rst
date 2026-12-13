@@ -132,9 +132,11 @@ Tuning
    ``<maxElements>`` is the number of updates (default 2000),
    ``<maxBytes>`` the size of their data (default 16 MiB);
    ``0`` means no limit.
-   ``<policy>`` is what happens when a limit is reached:
-   ``oldest`` drops the oldest queued updates to make room (the default),
-   ``newest`` drops the new update.
+   ``<policy>`` is what happens to a PV's update when a limit is reached:
+   ``oldest`` drops the PV's oldest queued update (the default),
+   ``newest`` replaces the PV's newest queued update with it.
+   Either way only updates that a later one of the same PV supersedes are dropped,
+   so a client always gets each PV's latest value.
    Applies to existing queues at once.
    See :doc:`../explanation/event-delivery`.
 

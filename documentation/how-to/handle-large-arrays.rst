@@ -26,10 +26,10 @@ Each client has a queue of updates waiting to be sent to it
 By default a queue holds up to 2000 updates or 16 MiB of data, whichever comes first.
 With a 4 MB image, that is four images per client.
 
-When a queue is full, the oldest updates are dropped by default,
-so a slow client gets the newest images and misses some in between.
+When a queue is full, the oldest queued images are dropped by default,
+so a slow client gets the most recent images and misses some in between.
 For images that is usually right.
-To keep the queued updates instead and drop new ones:
+To keep the queued images instead, with each new image replacing only the most recent queued one:
 
 .. code-block:: text
 

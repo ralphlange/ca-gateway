@@ -37,10 +37,16 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <unordered_map>
 
+// On overflow, only values superseded by a later value of the same subscription are dropped,
+// so every subscription's latest value is delivered (as an IOC's event queue does): an update
+// for a subscription that has an entry queued is merged with it, as the policy says; one for a
+// subscription with nothing queued makes room by dropping superseded entries, oldest first,
+// and is admitted beyond the limit if there are none (by at most one entry per subscription).
 enum GateQueueOverflowPolicy {
-    GATE_Q_DROP_OLDEST = 0, // evict from the front until the new entry fits (newest data wins)
-    GATE_Q_DROP_NEWEST = 1  // reject the incoming entry, keep what's already queued
+    GATE_Q_DROP_OLDEST = 0, // drop the subscription's oldest queued entry, append the update
+    GATE_Q_DROP_NEWEST = 1  // the update replaces the subscription's newest queued entry
 };
 
 // Limits are per queue (i.e. per downstream client); 0 means "no limit" for either one.
@@ -79,6 +85,8 @@ struct GateClientQueue {
     std::condition_variable cv;
     std::deque<Entry> q;
     size_t bytes = 0;
+    // Number of queued entries per owner (subscription), for the overflow handling.
+    std::unordered_map<const void*, size_t> pending;
     bool stop = false;
     bool flowCtrl = false; // client sent CA_PROTO_EVENTS_OFF; hold delivery (keep accumulating)
     bool started = false;

@@ -39,11 +39,17 @@ Limits
 A client that never catches up would make its queue grow without limit.
 So each queue has limits,
 by number of updates (2000 by default) and by the size of their data (16 MiB by default).
-When a limit is reached, the gateway drops updates:
-by default the oldest ones in the queue,
-so that the client still gets the most recent values once it catches up.
-The alternative policy drops the new update instead,
-keeping the older ones.
+When a limit is reached, the gateway drops updates,
+but only those that a later update of the same PV supersedes:
+the client always gets each PV's latest value.
+A new update of a PV that has updates queued either makes the gateway drop its oldest queued one
+(by default, so the client gets the most recent updates)
+or replaces its newest queued one
+(keeping the older ones).
+An update of a PV with nothing queued makes room by dropping superseded updates of other PVs, oldest first;
+if there are none, it is queued beyond the limit,
+which can thus be exceeded by one update per PV the client monitors.
+An IOC's event queue keeps each subscription's latest value the same way.
 ``gateSetQueueLimits`` sets both limits and the policy.
 
 Dropped updates are counted in the ``queueDropped`` statistics PV.
