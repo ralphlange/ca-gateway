@@ -1843,7 +1843,7 @@ int gate_put(void* channel, int src_type, const void* psrc, long no_elements) {
 struct PutNotifyCtx {
     gate_put_notify_callback* cb;
     void* user_arg;
-    bool cancelled = false; // gate_put_notify_cancel() detached it: don't call cb
+    bool cancelled; // gate_put_notify_cancel() detached it: don't call cb
 };
 
 // Pending upstream put-notifies by user_arg (rsrv's processNotify), and the user_args whose
@@ -1888,7 +1888,7 @@ void gate_put_notify(void* channel, int src_type, const void* psrc, long no_elem
     if (is_stat_handle(channel) || g_readOnly.load()) { cb(user_arg, -1); return; } // read-only
     GateChannel* gchan = ((GateView*)channel)->chan.get();
     CaContextGuard guard(gchan->caCtx);
-    auto* ctx = new PutNotifyCtx{cb, user_arg};
+    auto* ctx = new PutNotifyCtx{cb, user_arg, false};
     {
         std::lock_guard<std::mutex> lock(g_putNotifyMutex);
         g_putNotifyPending[user_arg] = ctx;
