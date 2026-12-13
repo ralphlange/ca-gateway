@@ -82,6 +82,9 @@ void gate_add_deny_cmd(const char* server, const char* pattern, const char* host
 void gate_load_pvlist_cmd(const char* server, const char* filename);
 void gate_clear_routes_cmd(const char* server);
 void gate_route_report_cmd(const char* server);
+// gateAsTest: the route and access a client (user, peer) would get for a PV on a server.
+void gate_as_test_cmd(const char* server, const char* pv, const char* user, const char* peer,
+                      const char* roles);
 // gateStart: configures rsrv from the servers; 0 if GateMain.cpp should now start rsrv.
 int gate_start(void);
 void gate_load_config(const char* filename);

@@ -170,6 +170,28 @@ Reports
 ``gateRouteReport [<server>]``
    List all servers, or one, with their interfaces, ports, clients and routes.
 
+``gateAsTest <server> <pv> <user> <peer> <roles>``
+   Show what a client would get for ``<pv>`` on ``<server>``,
+   like the ``asTest`` PV of the p4p gateway:
+   the route the name takes (or that it is denied),
+   with its upstream name, clients, access security group and level,
+   and the access the client gets: ``READ WRITE``, ``READ`` or ``NONE``.
+   ``<user>`` is the client's user name,
+   ``<peer>`` its host, as a name or an IPv4 address:
+   ``DENY FROM`` routes match its address,
+   host access groups (``HAG``) the name as given,
+   as they match the host name a real client reports.
+   ``<roles>`` is accepted for compatibility with p4p and ignored:
+   Channel Access has no roles.
+   Whether an IOC serves the PV isn't checked.
+
+   .. code-block:: text
+
+      epics> gateAsTest gw ops:temp alice ws1 ""
+      gateAsTest: server 'gw', PV 'ops:temp', user 'alice', peer 'ws1' ..., host 'ws1'
+        route: allowed, upstream 'ops:temp' through client 'default', as_group 'OPS', asl 0
+        access: READ WRITE
+
 ``gateQueueReport <level>``
    Print the totals of the client queues;
    with ``<level>`` greater than 0, also each client's queue.

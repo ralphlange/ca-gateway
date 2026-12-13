@@ -108,6 +108,13 @@ Things to know:
   rules with level 0 only to PVs of level 0.
 * There is one access security file for the whole gateway, shared by all servers.
 
+To check what a client gets, use ``gateAsTest`` on the gateway's console:
+it shows the route a PV takes for a client and the access the client gets there.
+
+.. code-block:: text
+
+   epics> gateAsTest office ops:temp bob ws1 ""
+
 Change the rules while the gateway runs
 ---------------------------------------
 

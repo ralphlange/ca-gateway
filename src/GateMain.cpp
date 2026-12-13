@@ -78,6 +78,14 @@ static const iocshFuncDef rrDef = GATE_IOCSH_FUNCDEF("gateRouteReport", 1, rrAs,
     "List the servers (or one) with their interfaces, clients and routes");
 static void rrCall(const iocshArgBuf *a) { gate_route_report_cmd(a[0].sval); }
 
+static const iocshArg atA0 = { "server", iocshArgString }, atA1 = { "pv", iocshArgString },
+                      atA2 = { "user", iocshArgString }, atA3 = { "peer", iocshArgString },
+                      atA4 = { "roles", iocshArgString };
+static const iocshArg * const atAs[] = { &atA0, &atA1, &atA2, &atA3, &atA4 };
+static const iocshFuncDef atDef = GATE_IOCSH_FUNCDEF("gateAsTest", 5, atAs,
+    "Show the route and access a client (user, peer host or address) would get for a PV on a server (roles: ignored, CA has none)");
+static void atCall(const iocshArgBuf *a) { gate_as_test_cmd(a[0].sval, a[1].sval, a[2].sval, a[3].sval, a[4].sval); }
+
 static const iocshArg ldA0 = { "filename", iocshArgString };
 static const iocshArg * const ldAs[] = { &ldA0 };
 static const iocshFuncDef ldDef = GATE_IOCSH_FUNCDEF("gateLoadConfig", 1, ldAs, "Load JSON config");
@@ -163,6 +171,7 @@ void gateIocRegister(void) {
     iocshRegister(&plDef, plCall);
     iocshRegister(&crDef, crCall);
     iocshRegister(&rrDef, rrCall);
+    iocshRegister(&atDef, atCall);
     iocshRegister(&ldDef, ldCall);
     iocshRegister(&laDef, laCall);
     iocshRegister(&siDef, siCall);

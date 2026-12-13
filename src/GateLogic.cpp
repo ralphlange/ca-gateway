@@ -2673,6 +2673,102 @@ static void report_server(const GateServer& srv) {
     }
 }
 
+// The rights asLib grants `user` on `host` through `member` at level `asl` -- what rsrv's claim
+// computes with asAddClient(). Without an access security file, everything is allowed.
+static const char* as_rights(ASMEMBERPVT member, int asl, const char* user, const char* host,
+                             bool& read, bool& write) {
+    read = write = true;
+    if (!asActive) return " (no access security file loaded)";
+    if (!member) {
+        read = write = false;
+        return " (no access security group: loaded after the channel was first claimed)";
+    }
+    ASCLIENTPVT client = NULL;
+    long status = asAddClient(&client, member, asl, (char*)user, (char*)host);
+    if (status) {
+        read = write = false;
+        return " (asAddClient failed)";
+    }
+    read = asCheckGet(client);
+    write = asCheckPut(client);
+    asRemoveClient(&client);
+    return "";
+}
+
+static const char* rights_name(bool read, bool write) {
+    return read ? (write ? "READ WRITE" : "READ") : (write ? "WRITE" : "NONE");
+}
+
+// gateAsTest <server> <pv> <user> <peer> <roles>: what a client would get, like p4p's
+// <statusprefix>asTest: the route the name takes on `server` for the client at `peer` (host name
+// or IPv4 address, for DENY FROM and HAG), and the access asLib grants `user` there. As in
+// rsrv's claim, HAGs see the host name as given, or the peer's address if asCheckClientIP is
+// set. `roles` is accepted for p4p compatibility only: CA has no roles. Whether an IOC serves the
+// name isn't checked.
+void gate_as_test_cmd(const char* server, const char* pv, const char* user, const char* peer,
+                      const char* roles) {
+    if (!server || !*server || !pv || !*pv || !user || !peer || !*peer) {
+        printf("Usage: gateAsTest <server> <pv> <user> <peer> <roles>\n");
+        return;
+    }
+    GateServer* srv = find_server(server);
+    if (!srv) {
+        printf("gateAsTest: no server '%s'\n", server);
+        return;
+    }
+    struct sockaddr_in addr;
+    unsigned int peerIp = 0;
+    if (aToIPAddr(peer, 0, &addr) == 0) peerIp = addr.sin_addr.s_addr;
+    char ipbuf[32] = "";
+    if (peerIp) {
+        addr.sin_port = 0;
+        ipAddrToDottedIP(&addr, ipbuf, sizeof(ipbuf));
+        char* colon = strchr(ipbuf, ':');
+        if (colon) *colon = '\0';
+    }
+    // The host string rsrv passes to asAddClient().
+    std::string host = asCheckClientIP ? std::string(ipbuf) : std::string(peer);
+
+    printf("gateAsTest: server '%s', PV '%s', user '%s', peer '%s'", server, pv, user, peer);
+    if (peerIp) printf(" (%s)", ipbuf);
+    else printf(" (doesn't resolve: DENY FROM can't match)");
+    printf(", host '%s'%s\n", host.c_str(), asCheckClientIP ? " (asCheckClientIP)" : "");
+    if (roles && *roles) printf("  roles '%s' ignored: Channel Access has no roles\n", roles);
+
+    bool read, write;
+    if (GateStatEntry* stat = find_stat(srv, pv)) {
+        const char* note = as_rights((ASMEMBERPVT)gate_get_as_member(stat), 0, user, host.c_str(),
+                                     read, write);
+        printf("  statistics PV (never writable)\n");
+        printf("  access: %s%s\n", rights_name(read, false), note);
+        return;
+    }
+    RouteMatch m;
+    std::vector<std::string> candidates;
+    if (!resolve_route(srv, pv, peerIp, m, candidates)) {
+        if (m.allowed)
+            printf("  route: allowed, but the server has no client to search with\n");
+        else
+            printf("  route: denied (a DENY route matches, or no ALLOW/ALIAS route does)\n");
+        printf("  access: NONE (not found)\n");
+        return;
+    }
+    std::string clientList;
+    for (const auto& c : candidates) clientList += (clientList.empty() ? "" : ",") + c;
+    printf("  route: allowed, upstream '%s' through client%s '%s', as_group '%s', asl %d\n",
+           m.upstream.c_str(), candidates.size() > 1 ? "s" : "", clientList.c_str(),
+           m.asg.c_str(), m.asl);
+    ASMEMBERPVT member = NULL;
+    if (asActive) asAddMember(&member, m.asg.c_str());
+    const char* note = as_rights(member, m.asl, user, host.c_str(), read, write);
+    if (member) asRemoveMember(&member);
+    if (write && g_readOnly.load()) {
+        write = false;
+        note = " (the configuration is readOnly)";
+    }
+    printf("  access: %s%s\n", rights_name(read, write), note);
+}
+
 void gate_route_report_cmd(const char* server) {
     std::vector<const GateServer*> list;
     {
