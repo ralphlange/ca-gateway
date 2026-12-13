@@ -18,6 +18,7 @@ struct dbChannelGate {
     struct dbChannel chan;
     void* gateHandle;
     char name[64];
+    char recordName[64]; /* name without '%', for RECORD_NAME() in camessage.c */
 };
 
 int dbRegisterServer(dbServer *psrv) {
@@ -124,6 +125,11 @@ struct dbChannel * dbChannel_create(const char *name) {
     gchan->gateHandle = gh;
     strncpy(gchan->name, name, sizeof(gchan->name)-1);
     gchan->chan.name = gchan->name;
+    {
+        size_t i;
+        for (i = 0; gchan->name[i]; i++)
+            gchan->recordName[i] = gchan->name[i] == '%' ? '_' : gchan->name[i];
+    }
     gate_fill_addr(&gchan->chan.addr, gh);
     gchan->chan.final_no_elements = gchan->chan.addr.no_elements;
     gchan->chan.final_type = gchan->chan.addr.field_type;
@@ -148,6 +154,12 @@ void dbChannelShow(dbChannel *chan, int level, unsigned short indent) {}
 void* gate_handle_from_dbchannel(struct dbChannel *chan) {
     struct dbChannelGate *gchan = (struct dbChannelGate *)((char*)chan - offsetof(struct dbChannelGate, chan));
     return gchan->gateHandle;
+}
+
+/* For RECORD_NAME() in camessage.c (GATEWAY PATCH): rsrv names the record in error messages. */
+const char *gate_dbchannel_record_name(struct dbChannel *chan) {
+    struct dbChannelGate *gchan = (struct dbChannelGate *)((char*)chan - offsetof(struct dbChannelGate, chan));
+    return gchan->recordName;
 }
 
 /* rsrv_gate_disconnect_channels() predicate (under rsrv's locks: takes none of the gateway's). */

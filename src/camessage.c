@@ -53,7 +53,10 @@
 #include "server.h"
 #include "special.h"
 
-#define RECORD_NAME(CHAN) (dbChannelRecord(CHAN)->name)
+/* GATEWAY PATCH: there is no record behind a channel (dbChannelRecord() is NULL). The channel
+ * name instead, without '%': some send_err() calls below use it as their format string, and a
+ * downstream name is chosen by the client. */
+#define RECORD_NAME(CHAN) gate_dbchannel_record_name(CHAN)
 
 static EVENTFUNC read_reply;
 

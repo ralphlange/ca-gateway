@@ -2064,7 +2064,9 @@ int gate_put(void* channel, int src_type, const void* psrc, long no_elements) {
     CaContextGuard guard(gchan->caCtx);
     int rc = ca_array_put(src_type, no_elements, gchan->caChid, psrc);
     ca_flush_io();
-    return rc;
+    // rsrv's write_action() reports ECA_PUTFAIL for a negative status only, and all ECA_*
+    // codes are positive: e.g. ECA_DISCONNCHID or ECA_NOWTACCESS used to pass as success.
+    return rc == ECA_NORMAL ? 0 : -1;
 }
 
 struct PutNotifyCtx {

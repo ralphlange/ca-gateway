@@ -113,6 +113,8 @@ void gate_cancel_claim(void* handle);
 // Whether `handle` (a gate_create_channel_for_client() handle) is bound to the upstream channel
 // `upstream` (a GateChannel*). For gateShim.c's gate_dbchannel_on_upstream().
 int gate_handle_on_upstream(void* handle, void* upstream);
+// gateShim.c: the channel name without '%', for rsrv's RECORD_NAME() (camessage.c GATEWAY PATCH).
+const char* gate_dbchannel_record_name(struct dbChannel* chan);
 // gateShim.c: rsrv_gate_disconnect_channels() predicate, `upstream` a GateChannel*.
 int gate_dbchannel_on_upstream(struct dbChannel* chan, void* upstream);
 // GATEWAY PATCHes in the vendored rsrv: disconnect the downstream channels `match` selects
