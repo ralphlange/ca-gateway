@@ -123,7 +123,7 @@ jobs:
             name: "B-3.15 Ub-24 gcc-13, static"
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         submodules: true
     - name: Automatic core dumper analysis
@@ -156,7 +156,7 @@ jobs:
           testTop/pyTestsApp/O.*/*.xml
       if: always()
     - name: Upload test artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: ${{ matrix.name }} - test results
         path: |
