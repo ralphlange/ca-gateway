@@ -1498,11 +1498,66 @@ static void sweep_thread(void*) {
     epicsEventSignal(g_sweepDone);
 }
 
+// Declared in libca's internal udpiiu.h; exported by libca in all supported Base versions
+// (calling convention: epicsStdCall on 7.0, epicsShareAPI on 3.15; empty except on Windows).
+#if defined(epicsStdCall)
+#  define GATE_LIBCA_CALL epicsStdCall
+#elif defined(epicsShareAPI)
+#  define GATE_LIBCA_CALL epicsShareAPI
+#else
+#  define GATE_LIBCA_CALL
+#endif
+void GATE_LIBCA_CALL caStartRepeaterIfNotInstalled(unsigned repeaterPort);
+
+// The gateway changes the environment while running (GateClient's EnvGuard, gate_start()),
+// which races with any other thread's getenv(): setenv() of a new variable and unsetenv() can
+// move the environment array under it (seen as a SIGSEGV in getenv()). The one such thread is
+// the CA repeater libca starts in this process when it can't start the caRepeater executable:
+// it reads EPICS_CAS_BEACON_ADDR_LIST/EPICS_CA_ADDR_LIST right after starting, i.e. at a random
+// moment after the first upstream client was created. So start it now, while nothing changes
+// the environment, and wait until it answers a registration (REPEATER_CONFIRM), which it only
+// does from its main loop, after those reads. A caRepeater process answers as well.
+static void wait_for_ca_repeater() {
+    unsigned short port = envGetInetPortConfigParam(&EPICS_CA_REPEATER_PORT,
+                                                    (unsigned short)CA_REPEATER_PORT);
+    caStartRepeaterIfNotInstalled(port);
+    SOCKET sock = epicsSocketCreate(AF_INET, SOCK_DGRAM, 0);
+    if (sock == INVALID_SOCKET) return;
+    osiSockAddr to;
+    memset(&to, 0, sizeof(to));
+    to.ia.sin_family = AF_INET;
+    to.ia.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    to.ia.sin_port = htons(port);
+    caHdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.m_cmmd = htons(REPEATER_REGISTER);
+    msg.m_available = htonl(INADDR_LOOPBACK);
+    bool confirmed = false;
+    for (int i = 0; i < 50 && !confirmed; i++) { // 5 s
+        sendto(sock, (const char*)&msg, sizeof(msg), 0, &to.sa, sizeof(to.ia));
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(sock, &fds);
+        struct timeval tmo = {0, 100000};
+        while (!confirmed && select((int)sock + 1, &fds, NULL, NULL, &tmo) > 0) {
+            caHdr reply;
+            int n = recv(sock, (char*)&reply, sizeof(reply), 0);
+            confirmed = n >= (int)sizeof(reply) && ntohs(reply.m_cmmd) == REPEATER_CONFIRM;
+            tmo.tv_sec = 0;
+            tmo.tv_usec = 0;
+        }
+    }
+    epicsSocketDestroy(sock);
+    if (!confirmed)
+        errlogPrintf("gateway: warning: no CA repeater answered on port %u\n", port);
+}
+
 extern "C" {
 // Every upstream CA client context belongs to a GateClient (gate_create_client_cmd), and every
-// libca call selects the right one -- see CaContextGuard. Only the idle-subscription sweep
-// needs starting here.
+// libca call selects the right one -- see CaContextGuard. Starts the CA repeater (see
+// wait_for_ca_repeater()) and the idle-subscription sweep.
 void gate_init(void) {
+    wait_for_ca_repeater();
     g_sweepWake = epicsEventMustCreate(epicsEventEmpty);
     g_sweepDone = epicsEventMustCreate(epicsEventEmpty);
     epicsThreadCreate("gateSweep", epicsThreadPriorityLow,
