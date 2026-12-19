@@ -10,6 +10,7 @@ gateway-v2: the classic Gateway's command line, environment and pvlist, converte
   gateway.restart and stopped by gateway.killer.
 """
 
+import contextlib
 import ctypes
 import ctypes.util
 import importlib.machinery
@@ -432,6 +433,21 @@ def alive(pid: int) -> bool:
         return True
 
 
+@contextlib.contextmanager
+def log_on_failure(path: str):
+    """A failed assertion's message gets the log of gateway-v2 and the gateway appended: their
+    output goes there with -log and -server, where the test report wouldn't show it."""
+    try:
+        yield
+    except AssertionError as e:
+        try:
+            with open(path, errors="replace") as f:
+                log = f.read()
+        except OSError as oe:
+            log = f"(not readable: {oe})"
+        raise AssertionError(f"{e}\n--- {path} ---\n{log}") from e
+
+
 def test_run_in_foreground():
     """The classic command line runs the gateway: its pvlist (alias, DENY), its statistics
     prefix, -log, and SIGTERM ending both."""
@@ -441,29 +457,32 @@ def test_run_in_foreground():
         conftest.gateway_channel_access_env(),
     ):
         home = v2_home(tmp)
-        with open(os.path.join(home, "gw.log"), "w") as f:
+        logfile = os.path.join(home, "gw.log")
+        with open(logfile, "w") as f:
             f.write("previous log\n")
         proc = subprocess.Popen(v2_command_line(home, "-log", "gw.log"), env=clean_env(),
                                 stdin=subprocess.DEVNULL)
-        try:
-            assert wait_until(gateway_serving, 20.0), "gateway didn't start"
-            assert get("gateway:passive0") is not None
-            assert get("ioc:passive0", timeout=2.0) is None  # DENY
-            assert get("gwtest:pvtotal.DESC") == "Total PVs"
-            proc.send_signal(signal.SIGTERM)
-            assert proc.wait(timeout=15.0) == 0
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-        with open(os.path.join(home, "gw.log")) as f:
-            log = f.read()
-        assert "gateStart: CA server running" in log
-        assert "gateway-v2: gateway (pid" in log
-        rotated = [n for n in os.listdir(home) if n.startswith("gw.log.")]
-        assert len(rotated) == 1, "the previous log wasn't kept as gw.log.<time>"
-        for name in ("gateway.json", "gateway.pvlist", "st.cmd"):
-            assert os.path.exists(os.path.join(home, "gateway-v3", name))
+        with log_on_failure(logfile):
+            try:
+                assert wait_until(gateway_serving, 20.0), "gateway didn't start"
+                assert get("gateway:passive0") is not None
+                assert get("ioc:passive0", timeout=2.0) is None  # DENY
+                assert get("gwtest:pvtotal.DESC") == "Total PVs"
+                proc.send_signal(signal.SIGTERM)
+                status = proc.wait(timeout=15.0)
+                assert status == 0, f"gateway-v2 ended with status {status} on SIGTERM"
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            with open(logfile) as f:
+                log = f.read()
+            assert "gateStart: CA server running" in log
+            assert "gateway-v2: gateway (pid" in log
+            rotated = [n for n in os.listdir(home) if n.startswith("gw.log.")]
+            assert len(rotated) == 1, "the previous log wasn't kept as gw.log.<time>"
+            for name in ("gateway.json", "gateway.pvlist", "st.cmd"):
+                assert os.path.exists(os.path.join(home, "gateway-v3", name))
 
 
 def test_server_mode():
@@ -477,27 +496,29 @@ def test_server_mode():
         home = v2_home(tmp)
         killer = os.path.join(home, "gateway.killer")
         restart = os.path.join(home, "gateway.restart")
+        logfile = os.path.join(home, "gateway.log")
         result = subprocess.run(v2_command_line(home, "-server"), env=clean_env(),
                                 stdin=subprocess.DEVNULL, timeout=30.0)
         assert result.returncode == 0
         server_pid = None
-        try:
-            assert wait_until(lambda: os.path.exists(restart), 10.0)
-            assert wait_until(gateway_serving, 20.0), "gateway didn't start"
-            server_pid, first = pid_in(killer), pid_in(restart)
-            assert get("gateway:passive0") is not None
+        with log_on_failure(logfile):
+            try:
+                assert wait_until(lambda: os.path.exists(restart), 10.0)
+                assert wait_until(gateway_serving, 20.0), "gateway didn't start"
+                server_pid, first = pid_in(killer), pid_in(restart)
+                assert get("gateway:passive0") is not None
 
-            subprocess.run(["sh", restart], check=True)
-            assert wait_until(lambda: pid_in(restart) != first, 30.0), "no restart"
-            assert wait_until(gateway_serving, 20.0), "gateway didn't come back"
-            second = pid_in(restart)
+                subprocess.run(["sh", restart], check=True)
+                assert wait_until(lambda: pid_in(restart) != first, 30.0), "no restart"
+                assert wait_until(gateway_serving, 20.0), "gateway didn't come back"
+                second = pid_in(restart)
 
-            subprocess.run(["sh", killer], check=True)
-            assert wait_until(lambda: not alive(server_pid) and not alive(second), 15.0)
-            server_pid = None
-        finally:
-            if server_pid and alive(server_pid):
-                os.kill(server_pid, signal.SIGKILL)
-        with open(os.path.join(home, "gateway.log")) as f:
-            log = f.read()
-        assert log.count("gateStart: CA server running") == 2, log
+                subprocess.run(["sh", killer], check=True)
+                assert wait_until(lambda: not alive(server_pid) and not alive(second), 15.0)
+                server_pid = None
+            finally:
+                if server_pid and alive(server_pid):
+                    os.kill(server_pid, signal.SIGKILL)
+            with open(logfile) as f:
+                log = f.read()
+            assert log.count("gateStart: CA server running") == 2, "gateway not started twice"
