@@ -409,12 +409,13 @@ struct GateStatEntry {
     std::string name;
     std::function<double()> getter;
     bool isDouble = false; // false: DBF_LONG counter; true: DBF_DOUBLE rate (Hz or bytes/sec)
-    // A DBF_STRING constant instead, `text`: the "<name>.DESC" companion of each statistics
-    // PV, as the old Gateway served (StripTool legends, PV info dialogs, caget pv.DESC).
+    // A DBF_STRING constant instead, `text`: the "<name>.DESC" and "<name>.EGU" companions of
+    // each statistics PV, as a record's fields (the old Gateway served DESC) for StripTool
+    // legends, PV info dialogs, caget pv.DESC.
     bool isString = false;
     std::string text;
-    std::string units;     // only consulted for GR_*/CTRL_* requests of a rate entry
-    short precision = 0;   // ditto
+    std::string units;     // only consulted for GR_*/CTRL_* requests; also served as .EGU
+    short precision = 0;   // only consulted for GR_*/CTRL_* requests
     std::string asg;       // the access security group of asMember
     ASMEMBERPVT asMember = NULL;
     double lastValue = -1;
@@ -1925,7 +1926,7 @@ void gate_wait_channel_ready(void* handle) {
 // every non-double and every array/waveform PV (clients that promote their request type from
 // the reported native type, e.g. pyepics, would ask for the wrong representation entirely).
 // Statistics PVs (gateInitStats) are always a scalar DBF_LONG counter, (for the rate
-// entries) a DBF_DOUBLE or (for the .DESC entries) a DBF_STRING -- there's no upstream chid to ask.
+// entries) a DBF_DOUBLE or (for the .DESC/.EGU entries) a DBF_STRING -- there's no upstream chid to ask.
 int gate_native_ca_type(void* handle) {
     if (is_stat_handle(handle)) {
         const GateStatEntry* stat = (const GateStatEntry*)handle;
@@ -2894,7 +2895,8 @@ extern "C++" bool gate_init_stats(const std::string& server, const std::string& 
         statEntries[full] = std::move(entry);
     };
     // A statistics PV "<prefix><suffix>", plus its "<prefix><suffix>.DESC" (`desc`, at most
-    // 39 characters, as a record's DESC field), which the old Gateway served too.
+    // 39 characters, as a record's DESC field), which the old Gateway served too, and its
+    // "<prefix><suffix>.EGU" (`units`, empty for a plain count, as a record's EGU field).
     auto add = [&](const char* suffix, const char* desc, std::function<double()> getter,
                     bool isDouble = false, const char* units = "", short precision = 0) {
         std::string full = prefix + suffix;
@@ -2904,12 +2906,16 @@ extern "C++" bool gate_init_stats(const std::string& server, const std::string& 
             e.units = units;
             e.precision = precision;
         });
-        reg(full + ".DESC", [&](GateStatEntry& e) {
-            e.getter = []{ return 0.0; };
-            e.lastValue = 0; // constant: notify_stats_changed() never sees a change
-            e.isString = true;
-            e.text = desc;
-        });
+        auto field = [&](const char* fieldName, const char* text) {
+            reg(full + "." + fieldName, [&](GateStatEntry& e) {
+                e.getter = []{ return 0.0; };
+                e.lastValue = 0; // constant: notify_stats_changed() never sees a change
+                e.isString = true;
+                e.text = text;
+            });
+        };
+        field("DESC", desc);
+        field("EGU", units);
     };
     // "vctotal" is a count of Virtual Connection *objects* (one per downstream client's claim
     // on one PV), not of raw TCP connections -- it equals "active" (the PV-count) except when

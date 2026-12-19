@@ -25,10 +25,14 @@ Properties
 * Values are computed when read.
   Rates are computed every 2 seconds.
   Monitors get an update whenever a value changes.
-* Each has a description, a ``DBF_STRING`` PV named by appending ``.DESC``,
+* Each has a description and engineering units,
+  ``DBF_STRING`` PVs named by appending ``.DESC`` and ``.EGU``,
   as an IOC's records have:
-  ``gw:pvtotal.DESC`` reads ``Total PVs``.
-  Tools such as strip charts and PV info dialogs show it.
+  ``gw:pvtotal.DESC`` reads ``Total PVs``,
+  ``gw:searchRate.EGU`` reads ``Hz``.
+  Tools such as strip charts and PV info dialogs show them.
+  ``.EGU`` is empty for counts of PVs and updates,
+  and the same as the units in the PV's ``DBR_GR`` and ``DBR_CTRL`` replies.
 
 Counts
 ------

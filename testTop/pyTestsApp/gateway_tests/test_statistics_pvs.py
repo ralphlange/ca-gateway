@@ -1,10 +1,10 @@
 #!/usr/bin/env python
 """
-The statistics PVs' DESC fields and the search rate.
+The statistics PVs' DESC and EGU fields and the search rate.
 
-Each statistics PV has a ``<name>.DESC`` companion, a read-only string, as the classic
-Gateway had. ``searchRate`` counts the searches the gateway gets, found or not, as the
-classic Gateway's ``existTestRate`` did.
+Each statistics PV has ``<name>.DESC`` and ``<name>.EGU`` companions, read-only strings,
+as a record's fields (the classic Gateway had DESC). ``searchRate`` counts the searches
+the gateway gets, found or not, as the classic Gateway's ``existTestRate`` did.
 """
 import socket
 import struct
@@ -45,6 +45,17 @@ DESCRIPTIONS = {
     "queueMaxBytes": "Max. Queued Bytes",
     "queueDropped": "Dropped Updates",
 }
+
+UNITS = dict.fromkeys(DESCRIPTIONS, "")
+UNITS.update({
+    "upstreamEventRate": "Hz",
+    "downstreamEventRate": "Hz",
+    "upstreamVolumeRate": "B/s",
+    "downstreamVolumeRate": "B/s",
+    "searchRate": "Hz",
+    "queueBytes": "B",
+    "queueMaxBytes": "B",
+})
 
 # Two rate-statistics ticks: the first one may straddle the change being observed.
 RATE_SETTLE = 4.5
@@ -89,6 +100,19 @@ def test_desc_fields(name):
         # The value PV itself is still there, with its own type.
         value = connect(f"gwtest:{name}")
         assert ca.field_type(value) in (dbr.LONG, dbr.DOUBLE)
+
+
+@pytest.mark.parametrize("name", sorted(UNITS))
+def test_egu_fields(name):
+    with stats_env():
+        chid = connect(f"gwtest:{name}.EGU")
+        assert ca.field_type(chid) == dbr.STRING
+        assert ca.get(chid, timeout=5.0) == UNITS[name]
+        assert ca.read_access(chid)
+        assert not ca.write_access(chid)
+        # The same units as in the value PV's own DBR_CTRL reply.
+        value = connect(f"gwtest:{name}")
+        assert ca.get_ctrlvars(value, timeout=5.0)["units"] == UNITS[name]
 
 
 def test_desc_field_monitor():
