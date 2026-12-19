@@ -12,6 +12,10 @@ User=gateway
 WorkingDirectory=/etc/epics/gateway
 RuntimeDirectory=gateway
 LogsDirectory=gateway
+# Each client and each IOC connection takes a file descriptor and two threads;
+# the default soft limit of 1024 open files is too low for a large gateway.
+LimitNOFILE=65536
+TasksMax=infinity
 # procServ restarts the gateway whenever it exits; systemd restarts procServ.
 ExecStart=/usr/bin/procServ --foreground --quiet --name=gateway \
     --ignore=^D^C --killsig=15 --holdoff=5 \

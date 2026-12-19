@@ -74,7 +74,8 @@ A write is refused
 * ``"readOnly": true`` in the configuration makes every PV read-only.
 * The access security file:
   check the group of the route (``gateRouteReport``, ``gateAsTest``) and the rules of that group.
-  User and host names are those the client reports, and are case sensitive.
+  User and host names are those the client reports.
+  User names are case sensitive, host names are not.
 * The IOC's own access security applies to the gateway's user and host, not the client's.
   A plain write (without callback) that the IOC refuses fails for the client with ``ECA_PUTFAIL``.
 

@@ -120,7 +120,44 @@ can be changed on the console without a restart.
 
 Clients notice a restart like that of an IOC:
 their channels disconnect,
-and the restarted gateway's beacons make them search again at once.
+and they search for them again,
+quickly at first, then less and less often,
+down to once every ``EPICS_CA_MAX_SEARCH_PERIOD`` (300 seconds by default).
+After a short restart, these searches find the gateway within seconds.
+After a longer one, it's the restarted gateway's beacons
+that make clients search again at once.
+Beacons reach only the clients on the networks in the GW Server's beacon ``addrlist``
+(or, with ``autoaddrlist``, on its interfaces' networks):
+clients behind routers that don't pass them
+can take up to ``EPICS_CA_MAX_SEARCH_PERIOD`` to reconnect.
+So keep restarts short,
+or add those clients' networks to the beacon ``addrlist``.
+
+Raise the limits for a large gateway
+------------------------------------
+
+Each client connection takes a network socket (a file descriptor) and two threads:
+one that reads its requests and one that sends its updates.
+Each IOC connection takes a socket and two threads too,
+for each GW Client that connects to that IOC.
+A gateway with 800 clients and 300 IOCs
+therefore needs more than 1100 file descriptors and 2200 threads.
+
+systemd limits a service to 1024 open files by default
+(the soft limit, which is the one that counts),
+and its number of threads to a share of the system's maximum.
+A gateway that reaches a limit can't accept more clients
+or connect to more IOCs.
+Raise the limits in the ``[Service]`` section of the unit:
+
+.. code-block:: ini
+
+   LimitNOFILE=65536
+   TasksMax=infinity
+
+procServ passes them on to the gateway.
+Without systemd, raise the open files limit with ``ulimit -n`` before starting procServ.
+Check the limits of a running gateway in ``/proc/<pid>/limits``.
 
 Run several gateways on one host
 --------------------------------
