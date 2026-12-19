@@ -98,6 +98,20 @@ Each GW Client has its own address list.
    Accepted with a warning;
    Channel Access sends searches to ``serverport``.
 
+``EPICS_CA_*`` (string, number, boolean or list of strings)
+   Channel Access client settings for this GW Client only,
+   as p4p's ``EPICS_PVA_*`` keys:
+   for example ``"EPICS_CA_MAX_ARRAY_BYTES": 10000000`` or ``"EPICS_CA_CONN_TMO": 60``.
+   They override the process environment and the keys above
+   (``EPICS_CA_ADDR_LIST`` replaces ``addrlist``, used as given).
+   A boolean becomes ``YES`` or ``NO``, a list its items separated by spaces.
+   Accepted are the variables the client library reads:
+   ``EPICS_CA_ADDR_LIST``, ``EPICS_CA_AUTO_ADDR_LIST``, ``EPICS_CA_SERVER_PORT``,
+   ``EPICS_CA_REPEATER_PORT``, ``EPICS_CA_CONN_TMO``, ``EPICS_CA_MAX_SEARCH_PERIOD``,
+   ``EPICS_CA_MAX_ARRAY_BYTES``, ``EPICS_CA_AUTO_ARRAY_BYTES``, ``EPICS_CA_NAME_SERVERS``
+   and ``EPICS_CA_MCAST_TTL``;
+   others are ignored with a warning.
+
 .. _ref-config-servers:
 
 Gateway Servers
@@ -183,10 +197,36 @@ A Gateway Server is a set of network interfaces on which the gateway accepts Cha
    Accepted with a warning;
    not supported.
 
+``EPICS_CAS_*``, ``EPICS_CA_*`` (string, number, boolean or list of strings)
+   Channel Access server settings,
+   as p4p's ``EPICS_PVA*`` keys,
+   converted as for GW Clients.
+   They override the process environment.
+
+   ``EPICS_CAS_INTF_ADDR_LIST``, ``EPICS_CAS_SERVER_PORT``,
+   ``EPICS_CAS_BEACON_ADDR_LIST``, ``EPICS_CAS_AUTO_BEACON_ADDR_LIST``
+   and ``EPICS_CAS_IGNORE_ADDR_LIST``
+   are this GW Server's ``interface``, ``serverport``, ``addrlist``, ``autoaddrlist`` and ``ignoreaddr``,
+   and override those keys.
+
+   ``EPICS_CAS_BEACON_PERIOD``, ``EPICS_CAS_BEACON_PORT``,
+   ``EPICS_CA_MAX_ARRAY_BYTES``, ``EPICS_CA_AUTO_ARRAY_BYTES`` and ``EPICS_CA_MCAST_TTL``
+   apply to all GW Servers (see the note below):
+   GW Servers that give them must give the same values.
+   ``gateStart`` sets them before it starts the Channel Access server,
+   and ``gateRouteReport`` shows them.
+
+   Others are ignored with a warning,
+   among them ``EPICS_CA_ADDR_LIST``, ``EPICS_CA_AUTO_ADDR_LIST``, ``EPICS_CA_SERVER_PORT``,
+   ``EPICS_CA_BEACON_PERIOD`` and ``EPICS_CA_REPEATER_PORT``,
+   which a Channel Access server only uses as defaults of ``EPICS_CAS_*`` variables:
+   use those, or the keys above, instead.
+
 .. note::
 
    Beacons and the ignore list are not really per GW Server.
-   The gateway runs a single Channel Access server for all its GW Servers:
+   The gateway runs a single Channel Access server for all its GW Servers,
+   with one beacon period and one largest array size:
    the beacon destinations and ignored addresses of all GW Servers are merged
    (``autoaddrlist`` counts as ``true`` if it is for any GW Server),
    and beacons for each GW Server's port go to every destination.

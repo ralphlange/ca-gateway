@@ -86,6 +86,53 @@ static bool convert_alias_target(const std::string& in, int groups, std::string&
     return true;
 }
 
+// The variables the CA client library reads for a context (cac.cpp when it's created,
+// udpiiu.cpp at its first channel), which a client's "EPICS_CA_*" keys can set.
+static bool ca_client_variable(const std::string& name) {
+    static const char* const known[] = {
+        "EPICS_CA_ADDR_LIST", "EPICS_CA_AUTO_ADDR_LIST", "EPICS_CA_SERVER_PORT",
+        "EPICS_CA_REPEATER_PORT", "EPICS_CA_CONN_TMO", "EPICS_CA_MAX_ARRAY_BYTES",
+        "EPICS_CA_AUTO_ARRAY_BYTES", "EPICS_CA_MAX_SEARCH_PERIOD", "EPICS_CA_NAME_SERVERS",
+        "EPICS_CA_MCAST_TTL"};
+    for (const char* k : known)
+        if (name == k) return true;
+    return false;
+}
+
+// A server's "EPICS_CA*" key. rsrv is one CA server for all servers: the variables it reads per
+// interface are the server's own settings (and override its keys of the same meaning); those
+// it reads once, for all of them, go to spec.env, set when rsrv starts (gate_check_servers()
+// makes sure all servers agree). The EPICS_CA_* variables rsrv only uses as defaults of
+// EPICS_CAS_* ones are ignored with a hint: the gateway sets the CAS ones it uses from the keys.
+static void server_variable(const std::string& name, const std::string& value, const std::string& where,
+                            GateServerSpec& spec, std::vector<std::string>& errors) {
+    if (name == "EPICS_CAS_INTF_ADDR_LIST") {
+        spec.interfaces = split_ws(value);
+    } else if (name == "EPICS_CAS_SERVER_PORT") {
+        if (!parse_int(value, spec.port) || spec.port <= 0 || spec.port > 65535)
+            errors.push_back(where + ": \"" + name + "\" must be a port number");
+    } else if (name == "EPICS_CAS_BEACON_ADDR_LIST") {
+        spec.addrlist = value;
+    } else if (name == "EPICS_CAS_AUTO_BEACON_ADDR_LIST") {
+        spec.autoaddrlist = upper(value) != "NO";
+    } else if (name == "EPICS_CAS_IGNORE_ADDR_LIST") {
+        spec.ignoreaddr = split_ws(value);
+    } else if (name == "EPICS_CAS_BEACON_PERIOD" || name == "EPICS_CAS_BEACON_PORT" ||
+               name == "EPICS_CA_MAX_ARRAY_BYTES" || name == "EPICS_CA_AUTO_ARRAY_BYTES" ||
+               name == "EPICS_CA_MCAST_TTL") {
+        spec.env[name] = value;
+    } else {
+        const char* hint = "";
+        if (name == "EPICS_CA_ADDR_LIST" || name == "EPICS_CA_AUTO_ADDR_LIST")
+            hint = " (beacons: \"addrlist\", \"autoaddrlist\")";
+        else if (name == "EPICS_CA_SERVER_PORT") hint = " (\"serverport\")";
+        else if (name == "EPICS_CA_BEACON_PERIOD") hint = " (EPICS_CAS_BEACON_PERIOD)";
+        else if (name == "EPICS_CA_REPEATER_PORT") hint = " (EPICS_CAS_BEACON_PORT)";
+        errlogPrintf("gateLoadConfig: %s: \"%s\" ignored: not a setting of the gateway's CA "
+                     "server%s\n", where.c_str(), name.c_str(), hint);
+    }
+}
+
 bool gate_parse_pvlist(const std::string& text, const std::string& source,
                        std::vector<GateRouteSpec>& routes, std::vector<std::string>& errors) {
     std::istringstream iss(text);
@@ -317,6 +364,39 @@ public:
             errors.push_back(where + ": \"" + key + "\" must be a string or a list of strings");
         }
     }
+    // Keys starting with `prefix` (p4p's pass-through "EPICS_PVA*" keys, for CA), in file
+    // order: a string, a number, true/false (YES/NO) or a list of strings (joined by spaces).
+    std::vector<std::pair<std::string, std::string>> passthrough(const std::string& prefix) {
+        std::vector<std::pair<std::string, std::string>> out;
+        if (v.type != JVal::Object) return out;
+        for (const auto& kv : v.o) {
+            if (kv.first.compare(0, prefix.size(), prefix) != 0) continue;
+            used.insert(kv.first);
+            const JVal& j = kv.second;
+            std::string value;
+            if (j.type == JVal::String) value = j.s;
+            else if (j.type == JVal::Int) value = std::to_string(j.i);
+            else if (j.type == JVal::Double) {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%.17g", j.d);
+                value = buf;
+            } else if (j.type == JVal::Bool) value = j.b ? "YES" : "NO";
+            else if (j.type == JVal::Array) {
+                bool ok = true;
+                for (const auto& e : j.a) {
+                    if (e.type != JVal::String) ok = false;
+                    else value += (value.empty() ? "" : " ") + e.s;
+                }
+                if (!ok) errors.push_back(where + ": \"" + kv.first + "\" must contain strings");
+            } else {
+                errors.push_back(where + ": \"" + kv.first + "\" must be a string, a number, "
+                                 "true/false or a list of strings");
+                continue;
+            }
+            out.emplace_back(kv.first, value);
+        }
+        return out;
+    }
     // p4p keys this gateway accepts but doesn't implement.
     void unsupported(const char* key, const char* why) {
         if (get(key)) errlogPrintf("gateLoadConfig: %s: \"%s\" ignored (%s)\n", where.c_str(), key, why);
@@ -432,6 +512,12 @@ void gate_load_config(const char* filename) {
             r.str("provider", provider);
             if (provider != "ca") errors.push_back(w + ": \"provider\" must be \"ca\"");
             r.unsupported("bcastport", "Channel Access searches go to \"serverport\"");
+            // As p4p's "EPICS_PVA_*": the client's own CA settings, overriding the keys above.
+            for (const auto& kv : r.passthrough("EPICS_CA_")) {
+                if (ca_client_variable(kv.first)) spec.env[kv.first] = kv.second;
+                else errlogPrintf("gateLoadConfig: %s: \"%s\" ignored: the CA client library "
+                                  "doesn't read it\n", w.c_str(), kv.first.c_str());
+            }
             r.warn_unknown();
             w = file + " client '" + spec.name + "'";
             if (spec.name.empty()) errors.push_back(file + " clients[" + std::to_string(i) + "]: \"name\" missing");
@@ -467,6 +553,9 @@ void gate_load_config(const char* filename) {
             r.unsupported("bcastport", "Channel Access servers receive searches on \"serverport\"");
             r.unsupported("getholdoff", "not implemented");
             r.unsupported("acf_client", "ACF INP links are not supported");
+            // As p4p's "EPICS_PVA*": the server's CA server settings, overriding the keys above.
+            for (const auto& kv : r.passthrough("EPICS_CA"))
+                server_variable(kv.first, kv.second, w, sc.spec, errors);
             if (sc.spec.name.empty()) errors.push_back(w + ": \"name\" missing");
             else if (!serverNames.insert(sc.spec.name).second) errors.push_back(w + ": defined twice");
             else if (gate_server_defined(sc.spec.name)) errors.push_back(w + ": already exists");

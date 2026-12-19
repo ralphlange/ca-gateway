@@ -6,6 +6,12 @@ Environment variables
 The gateway is configured through its configuration file and commands, not through the environment.
 Some EPICS environment variables still matter, and some that you may know from the |v2| are ignored.
 
+The variables that matter can also be set in the configuration file,
+per Gateway Client (``EPICS_CA_*`` keys) and for the Gateway Servers (``EPICS_CAS_*`` and some ``EPICS_CA_*`` keys),
+as in p4p's gateway;
+see :ref:`ref-config`.
+Values there override the environment.
+
 Variables that are used
 -----------------------
 

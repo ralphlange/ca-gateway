@@ -3,6 +3,7 @@
 // Gateway configuration: the p4p-style JSON file (gateLoadConfig, GateConfig.cpp), pvlist files
 // (GateConfig.cpp), and the C++ entry points GateLogic.cpp offers to apply them. The iocsh
 // commands (gate_db_interface.h) are thin wrappers around the same entry points.
+#include <map>
 #include <string>
 #include <vector>
 #ifndef PCRE2_CODE_UNIT_WIDTH
@@ -28,6 +29,9 @@ struct GateClientSpec {
     std::string addrlist;
     bool autoaddrlist = true;
     int port = 0;               // "serverport"; 0: EPICS_CA_SERVER_PORT's default
+    // "EPICS_CA_*" keys, as p4p's "EPICS_PVA_*" client keys: set, verbatim, while the client's
+    // CA context is created, after (so overriding) the settings above.
+    std::map<std::string, std::string> env;
 };
 
 struct GateServerSpec {
@@ -38,6 +42,10 @@ struct GateServerSpec {
     bool autoaddrlist = true;            // automatic beacon destinations
     std::vector<std::string> ignoreaddr;
     int port = 0;                        // "serverport"; 0: from the environment
+    // rsrv's settings for all servers ("EPICS_CAS_BEACON_PERIOD", ...), from "EPICS_CA*" keys,
+    // as p4p's "EPICS_PVA*" server keys; set when rsrv starts. (Keys for the settings above
+    // are read into them.)
+    std::map<std::string, std::string> env;
 };
 
 // --- GateLogic.cpp

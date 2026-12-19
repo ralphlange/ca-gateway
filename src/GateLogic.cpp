@@ -167,16 +167,22 @@ private:
 // UDP search interface is built). The constructor therefore sets all three, creates the
 // context *and* one throwaway channel to force that second read, and restores the environment
 // -- after which this client's configuration is fixed, regardless of other clients, the
-// process environment, or which thread later creates channels in it.
+// process environment, or which thread later creates channels in it. `env` (the client's
+// "EPICS_CA_*" configuration keys) is set the same way, after (so overriding) the three: every
+// variable libca reads for a context is read at one of those two moments.
 class GateClient {
 public:
-    GateClient(const std::string& name, const std::string& addr_list, bool auto_addr, int port) : name(name), ctx(NULL) {
+    GateClient(const std::string& name, const std::string& addr_list, bool auto_addr, int port,
+               const std::map<std::string, std::string>& env) : name(name), ctx(NULL) {
         // Always set, even when empty: otherwise the process's own EPICS_CA_ADDR_LIST would leak
         // into a client configured with no address list.
         EnvGuard addrEnv("EPICS_CA_ADDR_LIST", with_port(addr_list, port));
         std::unique_ptr<EnvGuard> portEnv;
         EnvGuard autoEnv("EPICS_CA_AUTO_ADDR_LIST", auto_addr ? "YES" : "NO");
         if (port > 0) portEnv.reset(new EnvGuard("EPICS_CA_SERVER_PORT", std::to_string(port)));
+        // Declared after the guards above, so restored before them; the keys are distinct.
+        std::vector<std::unique_ptr<EnvGuard>> passEnv;
+        for (const auto& kv : env) passEnv.emplace_back(new EnvGuard(kv.first.c_str(), kv.second));
 
         ca_client_context* prev = ca_current_context();
         if (prev) ca_detach_context();
@@ -988,6 +994,8 @@ struct GateServer {
     bool autoBeacon = true;
     std::vector<std::string> ignoreAddrs;
     int port = 0;                          // 0: rsrv's default (default_server_port())
+    // Its "EPICS_CA*" settings that rsrv has once for all servers (GateServerSpec::env).
+    std::map<std::string, std::string> rsrvEnv;
     // Guarded by routesMutex. A server whose routes were never configured (no "pvlist" or
     // "pvs", no route command) allows everything, as p4p's default pvlist ".* ALLOW";
     // once configured, even an empty list (e.g. after gateClearRoutes) denies everything.
@@ -2393,11 +2401,15 @@ extern "C++" bool gate_create_client(const GateClientSpec& spec, std::string& er
     std::lock_guard<std::mutex> lock(channelsMutex);
     // Existing channels hold on to their client's CA context, so a client can't be replaced.
     if (clients.count(spec.name)) { err = "client '" + spec.name + "' already exists"; return false; }
-    auto client = std::make_shared<GateClient>(spec.name, spec.addrlist, spec.autoaddrlist, spec.port);
+    auto client = std::make_shared<GateClient>(spec.name, spec.addrlist, spec.autoaddrlist, spec.port,
+                                               spec.env);
     if (!client->getCtx()) { err = "failed to create a CA context for client '" + spec.name + "'"; return false; }
     clients[spec.name] = client;
-    errlogPrintf("gateway: client '%s' created (addrlist='%s' autoaddrlist=%d serverport=%d)\n",
-                 spec.name.c_str(), spec.addrlist.c_str(), spec.autoaddrlist ? 1 : 0, spec.port);
+    std::string env;
+    for (const auto& kv : spec.env) env += " " + kv.first + "='" + kv.second + "'";
+    errlogPrintf("gateway: client '%s' created (addrlist='%s' autoaddrlist=%d serverport=%d%s)\n",
+                 spec.name.c_str(), spec.addrlist.c_str(), spec.autoaddrlist ? 1 : 0, spec.port,
+                 env.c_str());
     return true;
 }
 
@@ -2432,6 +2444,7 @@ static std::unique_ptr<GateServer> build_server(const GateServerSpec& spec, std:
     srv->autoBeacon = spec.autoaddrlist;
     srv->ignoreAddrs = spec.ignoreaddr;
     srv->port = spec.port;
+    srv->rsrvEnv = spec.env;
     return srv;
 }
 
@@ -2449,6 +2462,15 @@ static bool check_server(const GateServer& srv, const std::vector<const GateServ
     for (const GateServer* op : others) {
         const GateServer& o = *op;
         if (o.name == srv.name) { err = "server '" + srv.name + "' already exists"; return false; }
+        for (const auto& kv : srv.rsrvEnv) {
+            auto it = o.rsrvEnv.find(kv.first);
+            if (it != o.rsrvEnv.end() && it->second != kv.second) {
+                err = "server '" + srv.name + "' and server '" + o.name + "': different " + kv.first +
+                      " ('" + kv.second + "', '" + it->second + "'), which the CA server has once "
+                      "for all servers";
+                return false;
+            }
+        }
         bool oWildcard = std::find(o.ifaceAddrs.begin(), o.ifaceAddrs.end(), 0u) != o.ifaceAddrs.end();
         if (wildcard || oWildcard) {
             err = "server '" + srv.name + "' and server '" + o.name +
@@ -2679,6 +2701,8 @@ static void report_server(const GateServer& srv) {
     printf("server '%s': interface %s, clients %s, serverport %d\n", srv.name.c_str(),
            join(srv.interfaces).c_str(), srv.clients.empty() ? "(none)" : join(srv.clients).c_str(),
            (int)effective_port(srv));
+    for (const auto& kv : srv.rsrvEnv)
+        printf("  %s=%s (for all servers)\n", kv.first.c_str(), kv.second.c_str());
     std::lock_guard<std::mutex> lock(routesMutex);
     if (!srv.explicitRoutes) {
         printf("  (no routes configured: .* ALLOW DEFAULT 0)\n");
@@ -2844,6 +2868,14 @@ int gate_start(void) {
     epicsEnvSet("EPICS_CAS_BEACON_ADDR_LIST", join(beacons).c_str());
     epicsEnvSet("EPICS_CAS_AUTO_BEACON_ADDR_LIST", autoBeacon ? "YES" : "NO");
     epicsEnvSet("EPICS_CAS_IGNORE_ADDR_LIST", join(ignores).c_str());
+    // The servers' "EPICS_CA*" settings rsrv has once for all of them (beacon period and port,
+    // array sizes): check_server() made sure the servers agree. Left set, as rsrv's beacon task
+    // reads EPICS_CAS_BEACON_PERIOD only once it runs.
+    for (const auto& kv : servers)
+        for (const auto& e : kv.second->rsrvEnv) {
+            epicsEnvSet(e.first.c_str(), e.second.c_str());
+            errlogPrintf("gateStart: %s=%s\n", e.first.c_str(), e.second.c_str());
+        }
     g_started.store(true, std::memory_order_release);
     errlogPrintf("gateStart: starting the CA server on %s\n", join(ifaces).c_str());
     return 0;
