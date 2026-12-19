@@ -1,11 +1,18 @@
-<a target="_blank" href="http://semver.org">![Version][badge.version]</a>
-<a target="_blank" href="https://github.com/epics-extensions/ca-gateway/actions/workflows/ci-scripts-build.yml">![GitHub Actions status][badge.gha]</a>
-<a target="_blank" href="https://app.codacy.com/gh/epics-extensions/ca-gateway/dashboard">![Codacy grade][badge.codacy]</a>
+<a target="_blank" href="https://github.com/ralphlange/ca-gateway/actions/workflows/ci-scripts-build.yml?query=branch%3Areimplement-using-rsrv">![GitHub Actions status][badge.gha]</a>
 
 
-# Channel Access PV Gateway
+# Channel Access PV Gateway (rsrv-based rewrite)
 
-The [EPICS](https://epics-controls.org) Channel Access PV Gateway is both a 
+> [!WARNING]
+> **Work in progress.**
+> This branch is an experimental rewrite of the CA Gateway.
+> It has not been released and is not yet ready for production use:
+> configuration and commands may still change.
+> The classic Gateway is on the
+> [`master` branch](https://github.com/epics-extensions/ca-gateway).
+> Feedback from testing is very welcome.
+
+The [EPICS](https://epics-controls.org) Channel Access PV Gateway is both a
 Channel Access server and Channel Access client.
 It provides a means for many clients to access a process variable,
 while making only one connection to the server that owns the process variable.
@@ -17,31 +24,42 @@ to needed process variables.
 The Gateway typically runs on a machine with multiple network cards,
 and the clients and the server may be on different subnets.
 
+This rewrite is built on `rsrv`, the Channel Access server of an IOC,
+instead of the PCAS server library.
+Its configuration follows the pvAccess gateway of
+[p4p](https://github.com/epics-base/p4p):
+one gateway can serve several networks, each through its own Gateway Server,
+and find PVs on several networks, each through its own Gateway Client.
+
+## Documentation
+
+The documentation is published, for the time being, at
+**<https://ralphlange.github.io/ca-gateway/>**.
+Its sources are in [`documentation/`](documentation/).
+
+- [Your first gateway](https://ralphlange.github.io/ca-gateway/tutorials/first-gateway.html)
+  is a tutorial to start with.
+- [Build and install](https://ralphlange.github.io/ca-gateway/how-to/build-and-install.html)
+  lists the requirements and the build steps.
+- [Migrate from the classic Gateway](https://ralphlange.github.io/ca-gateway/how-to/migrate-from-v2.html)
+  and the [comparison with the classic Gateway](https://ralphlange.github.io/ca-gateway/reference/v2-comparison.html)
+  cover what changes for an existing installation.
+
 ## Dependencies
 
-The CA Gateway is using the PCAS server library and needs the
-[PCAS module](https://github.com/epics-modules/pcas) when compiled against
-EPICS 7 (>= 3.16).
+- EPICS Base 3.15 or 7.0 (3.14 is not supported).
+- PCRE2 (`libpcre2-dev` or `pcre2-devel`).
+- Optional, for put logging to a log server:
+  [caPutLog](https://github.com/epics-modules/caPutLog) 4.1 or later
+  (only its header files are used).
 
-If you compile the CA Gateway with
-[caPutLog](https://github.com/epics-modules/caPutLog) support,
-a caPutLog version >= 3.5 is required.
+The PCAS module is not needed.
 
-## Continuous Integration and Static Code Analysis
+## Continuous Integration
 
-The CI jobs for CA Gateway are provided by
-[GitHub Actions](https://github.com/epics-extensions/ca-gateway/actions/workflows/ci-scripts-build.yml).
-
-Static Code Analysis is provided by
-[Codacy](https://www.codacy.com).
-
-## Links
-
-More details are available on the
-[CA Gateway main web page](http://www.aps.anl.gov/epics/extensions/gateway/).
+The CI jobs for this branch run on
+[GitHub Actions](https://github.com/ralphlange/ca-gateway/actions/workflows/ci-scripts-build.yml?query=branch%3Areimplement-using-rsrv),
+building against Base 3.15 and 7.0 and running the test suite in `testTop/`.
 
 <!-- Links -->
-<!-- Links -->
-[badge.version]: https://badge.fury.io/gh/epics-extensions%2Fca-gateway.svg
-[badge.gha]: https://github.com/epics-extensions/ca-gateway/actions/workflows/ci-scripts-build.yml/badge.svg
-[badge.codacy]: https://app.codacy.com/project/badge/Grade/380b43d8acf743eab6b6236a5aa104a4
+[badge.gha]: https://github.com/ralphlange/ca-gateway/actions/workflows/ci-scripts-build.yml/badge.svg?branch=reimplement-using-rsrv
