@@ -9,6 +9,9 @@ include $(TOP)/configure/CONFIG
 
 PROD_IOC = gateway
 
+# Runs the gateway with a classic Gateway (2.x) command line
+SCRIPTS_HOST += gateway-v2
+
 # Copy of rsrv
 gateway_SRCS += camessage.c camsgtask.c caserverio.c caservertask.c
 gateway_SRCS += cast_server.c online_notify.c

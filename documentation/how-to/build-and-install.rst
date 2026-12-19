@@ -34,6 +34,8 @@ Build
    $ make
 
 The program is ``bin/<EPICS_HOST_ARCH>/gateway``.
+Next to it is ``gateway-v2`` (a Python 3 script),
+which runs it with the command line of the |v2|, see :doc:`../reference/gateway-v2`.
 
 To check a build without put logging, even if ``CAPUTLOG`` is set:
 

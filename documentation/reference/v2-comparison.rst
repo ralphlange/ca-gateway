@@ -13,6 +13,7 @@ Command line options
 This gateway's only command line argument is an optional startup script of shell commands,
 as for an IOC.
 Everything else is configured in the configuration file or with shell commands.
+:doc:`gateway-v2` takes the |v2|'s command line and converts it as this table says.
 
 .. list-table::
    :header-rows: 1

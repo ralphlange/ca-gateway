@@ -15,3 +15,4 @@ For the reasons behind the behaviour described here, see :doc:`../explanation/in
    environment
    build-options
    v2-comparison
+   gateway-v2

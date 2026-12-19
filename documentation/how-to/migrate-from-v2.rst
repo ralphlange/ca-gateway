@@ -5,6 +5,35 @@ This guide converts a |v2| setup (command line options, ``GATEWAY.pvlist``, ``GA
 to this gateway.
 The complete list of options and their equivalents is in :doc:`../reference/v2-comparison`.
 
+Let gateway-v2 convert it
+-------------------------
+
+``gateway-v2``, installed next to the gateway, takes the |v2|'s command line and environment.
+To try this gateway without changing anything else,
+put ``gateway-v2`` where the |v2|'s command line calls ``gateway``:
+
+.. code-block:: console
+
+   $ gateway-v2 -sip 192.168.10.5 -cip "10.0.255.255" -pvlist GATEWAY.pvlist \
+       -access GATEWAY.access -putlog gateway.putlog -prefix gw:office -ro -server
+
+It converts the command line, the environment and the pvlist into a configuration of this gateway,
+writes it into the directory ``gateway-v3``,
+and runs the gateway with it,
+in the background with ``-server``, restarting it, as the |v2| did.
+It prints notes about options it can't convert and settings worth a second look.
+
+To migrate for good, let it only write the configuration:
+
+.. code-block:: console
+
+   $ gateway-v2 <the same options> --convert-only --config-dir /etc/gateway/office
+
+Then check the notes at the top of ``st.cmd``,
+and run the gateway with ``st.cmd`` as in :doc:`run-as-a-service`.
+:doc:`../reference/gateway-v2` describes every conversion.
+The rest of this guide does the same by hand.
+
 Start from the command line
 ---------------------------
 
@@ -69,25 +98,29 @@ Most pvlist files work unchanged.
 Check for these differences:
 
 Regular expressions
-   If your |v2| was built without ``USE_PCRE`` (the default),
-   its patterns are GNU basic regular expressions.
-   Replace ``\(`` and ``\)`` with ``(`` and ``)``.
-   Other differences between the flavours rarely matter in PV name patterns,
-   but check patterns with ``+``, ``?``, ``|`` and ``{}``,
-   which are literal characters in basic regular expressions.
+   If your |v2| was built without ``USE_PCRE2`` (the default),
+   its patterns are GNU regex in Emacs syntax.
+   Replace ``\(``, ``\)`` and ``\|`` with ``(``, ``)`` and ``|``.
+   ``+`` and ``?`` mean the same in both,
+   but ``(``, ``)``, ``{``, ``}`` and ``|`` are literal characters in the |v2|'s patterns:
+   escape them with a backslash.
+   :doc:`../reference/gateway-v2` lists all differences.
 
 ``EVALUATION ORDER DENY, ALLOW``
    Not supported:
    a matching ``DENY`` always wins here.
-   Remove ``DENY`` lines that you relied on being overridden,
-   or make their patterns narrower.
+   In this order, the |v2| never used ``DENY`` lines without hosts:
+   remove them.
+
+``PATTERN`` and ``PV`` lines
+   Replace them with ``ALLOW``, which they meant in the |v2|.
 
 Capture groups in ``ALLOW`` lines
    Not allowed.
    Use non-capturing groups, ``(?:...)``.
 
 Comments after a rule
-   Not supported:
+   Not supported here:
    move them to a line of their own.
 
 Default access security level

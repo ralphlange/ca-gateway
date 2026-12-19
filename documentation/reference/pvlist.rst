@@ -128,14 +128,17 @@ Differences to the |v2|
 -----------------------
 
 * Regular expressions are PCRE2 in all cases.
-  The |v2|'s default regular expression flavour (GNU basic regular expressions, with ``\(...\)`` groups) is not supported:
-  convert ``\(`` and ``\)`` to ``(`` and ``)``.
-  Negated patterns (``!pattern``) are not supported.
+  The |v2|'s default flavour (GNU regex in Emacs syntax, with ``\(...\)`` groups) is not supported,
+  nor are negated patterns (``!pattern``).
+  :doc:`gateway-v2` converts both.
 * The |v2| searched each list from the bottom up and used the first match;
   here the last match is used.
   The result is the same.
 * Only the evaluation order ``ALLOW, DENY`` exists:
   a matching ``DENY`` always wins.
+  (With ``DENY, ALLOW``, the |v2| ignored ``DENY`` lines without hosts.)
+* Comments at the end of a line, which the |v2| allowed, are not supported.
+* ``PATTERN`` and ``PV``, which the |v2| took as ``ALLOW``, are not supported.
 * The default access security level is ``0`` (the |v2|:
   ``1``).
 * ``ALLOW`` patterns can't have capture groups.

@@ -1,0 +1,787 @@
+#!/usr/bin/env python3
+"""
+gateway-v2: run the CA Gateway with the command line of the classic Gateway (2.x).
+
+Takes the classic Gateway's options and environment, converts them into a configuration of
+this gateway (a JSON configuration file, a pvlist and a startup script) and runs the gateway
+with it, keeping its standard input open, as the classic Gateway needed none.
+With --convert-only it only writes the configuration, to be used directly from then on.
+
+The conversion follows the classic Gateway's source (gateway.cc, gateAs.cc), including:
+- its pvlist dialect: GNU regex in Emacs syntax (glibc's re_compile_pattern() default, as the
+  classic Gateway never set re_syntax_options), the access security level 1 it gave routes
+  without one, PATTERN/PV as synonyms for ALLOW, comments after '#' anywhere on a line,
+  and EVALUATION ORDER DENY, ALLOW, in which it never consulted plain DENY lines;
+- its environment handling: -cip sets EPICS_CA_ADDR_LIST and EPICS_CA_AUTO_ADDR_LIST=NO,
+  -cport EPICS_CA_SERVER_PORT, which is also the server port without -sport, and beacons go to
+  EPICS_CAS_BEACON_ADDR_LIST, else to EPICS_CA_ADDR_LIST, as in its server library (PCAS);
+- -home/GATEWAY_HOME, -log (with the old log renamed to <log>.<time>), -server (in the
+  background, restarting the gateway whenever it ends, at most 10 times in 10 minutes),
+  -uid/-gid, and the gateway.killer and gateway.restart scripts.
+
+Wrapper options (two dashes, which no classic option has):
+  --convert-only     write the configuration and stop
+  --config-dir DIR   where to write it (default: gateway-v3 in the home directory)
+  --gateway PATH     the gateway executable (default: gateway next to this script)
+  --pcre             the classic Gateway was built with USE_PCRE2
+  --neg-regexp       the classic Gateway was built with USE_NEG_REGEXP ("!pattern")
+  --shell            run the gateway in the foreground with its interactive shell
+"""
+
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+# The classic Gateway's options, in the order it tested them: an argument is taken as the
+# first option it *starts with* (strncmp with the option's length), and a value can't start
+# with '-'. ("-caputlogjson" must come before "-caputlog".)
+V2_OPTIONS = [
+    ("-debug", "int"), ("-log", "str"), ("-pvlist", "str"), ("-access", "str"),
+    ("-command", "str"), ("-putlog", "str"), ("-caputlogjson", "str"), ("-caputlog", "str"),
+    ("-report", "str"), ("-home", "str"), ("-sip", "str"), ("-cip", "str"),
+    ("-signore", "str"), ("-sport", "int"), ("-cport", "int"),
+    ("-connect_timeout", "int"), ("-inactive_timeout", "int"), ("-dead_timeout", "int"),
+    ("-disconnect_timeout", "int"), ("-reconnect_inhibit", "int"), ("-server", "flag"),
+    ("-uid", "int"), ("-gid", "int"), ("-ro", "flag"), ("-prefix", "str"), ("-mask", "str"),
+    ("-no_cache", "flag"), ("-archive", "flag"), ("-no_scripts", "flag"), ("-help", "flag"),
+]
+
+WRAPPER_OPTIONS = {"--convert-only": False, "--config-dir": True, "--gateway": True,
+                   "--pcre": False, "--neg-regexp": False, "--shell": False}
+
+CA_DEFAULT_PORT = 5064
+NRESTARTS = 10          # the classic Gateway's server mode: at most NRESTARTS restarts
+RESTART_INTERVAL = 600  # within RESTART_INTERVAL seconds,
+RESTART_DELAY = 10      # and none sooner than RESTART_DELAY seconds after the last
+
+
+class UsageError(Exception):
+    pass
+
+
+class ConversionError(Exception):
+    pass
+
+
+def parse_int(text):
+    """sscanf("%d"): an optional sign and leading digits; the rest is ignored."""
+    i = 1 if text[:1] in "+-" else 0
+    j = i
+    while j < len(text) and text[j].isdigit():
+        j += 1
+    if j == i:
+        raise ValueError(text)
+    return int(text[:j])
+
+
+def parse_args(argv):
+    """Returns (v2 options, wrapper options)."""
+    v2, wrapper = {}, {}
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg.startswith("--"):
+            name, eq, value = arg.partition("=")
+            if name not in WRAPPER_OPTIONS:
+                raise UsageError(f"unknown option {arg}")
+            if WRAPPER_OPTIONS[name]:
+                if not eq:
+                    i += 1
+                    if i >= len(argv):
+                        raise UsageError(f"{name} needs a value")
+                    value = argv[i]
+                wrapper[name] = value
+            else:
+                wrapper[name] = True
+            i += 1
+            continue
+        for name, kind in V2_OPTIONS:
+            if arg.startswith(name):
+                break
+        else:
+            raise UsageError(f"bad option: {arg}")
+        if kind == "flag":
+            v2[name] = True
+        else:
+            i += 1
+            if i >= len(argv) or argv[i].startswith("-"):
+                raise UsageError(f"{name} needs a value")
+            value = argv[i]
+            if kind == "int":
+                try:
+                    value = parse_int(value)
+                except ValueError:
+                    raise UsageError(f"bad value {argv[i]} for {name}") from None
+                if name in ("-uid", "-gid") and value < 0:
+                    raise UsageError(f"bad value {argv[i]} for {name}")
+            v2[name] = value
+        i += 1
+    return v2, wrapper
+
+
+# --- pvlist patterns ---------------------------------------------------------------------
+
+_PCRE_SPECIAL = set("\\^$.|?*+()[]{}")
+
+
+def _lit(c):
+    return "\\" + c if c in _PCRE_SPECIAL else c
+
+
+def _class_lit(c):
+    return "\\" + c if c in "\\]^-[" else c
+
+
+_ALT = object()  # an alternation separator in an item list
+
+
+def _join(items):
+    return "".join("|" if it is _ALT else it[0] for it in items)
+
+
+def _parse_bracket(pat, i):
+    """An Emacs-syntax bracket expression starting after '[' at pat[i:]; returns (PCRE, next i).
+
+    No character classes ("[[:digit:]]" is the set '[', ':', 'd', 'i', 'g', 't' followed by a
+    literal ']'), backslash is an ordinary character, collating symbols "[.c.]" and equivalence
+    classes "[=c=]" of one character are recognized, as in glibc's regcomp."""
+    n = len(pat)
+    negate = False
+    if i < n and pat[i] == "^":
+        negate, i = True, i + 1
+    members = []
+    first = True
+
+    def element(i):
+        if pat[i] == "[" and i + 1 < n and pat[i + 1] in ".=":
+            close = pat.find(pat[i + 1] + "]", i + 2)
+            if close < 0:
+                raise ConversionError("unterminated [. or [= in a bracket expression")
+            elem = pat[i + 2:close]
+            if len(elem) != 1:
+                raise ConversionError(f"collating element '{elem}' is not supported")
+            return elem, close + 2
+        return pat[i], i + 1
+
+    while True:
+        if i >= n:
+            raise ConversionError("unmatched [")
+        if pat[i] == "]" and not first:
+            i += 1
+            break
+        first = False
+        start, i = element(i)
+        if i + 1 < n and pat[i] == "-" and pat[i + 1] != "]":
+            end, i = element(i + 1)
+            if ord(end) >= ord(start):  # glibc allows empty ranges (z-a): they match nothing
+                members.append((start, end))
+        else:
+            members.append((start, start))
+    if not members:
+        return ("[\\s\\S]" if negate else "(?!)"), i
+    body = "".join(_class_lit(a) if a == b else _class_lit(a) + "-" + _class_lit(b)
+                   for a, b in members)
+    return "[" + ("^" if negate else "") + body + "]", i
+
+
+def emacs_to_pcre(pat, capture):
+    """Translates a pattern of the classic Gateway's default build (glibc regex, Emacs syntax)
+    into PCRE2 with the same meaning for a match of the whole name.
+
+    Emacs syntax: \\( \\) group, \\| alternative, * + ? repeat (literal at the start of the
+    pattern, a group or an alternative, or after an anchor; several in a row combine),
+    ( ) { } | \\{ \\} \\+ \\? are literal, ^ is an anchor only at the start of the pattern, a
+    group or an alternative, $ only at the end or before \\) or \\|, \\w \\W \\s \\S \\< \\> \\b
+    \\B \\` \\' are GNU operators, \\1 to \\9 back-references, and a backslash before any
+    other character makes it literal. Groups become non-capturing unless `capture`."""
+    groups = [[]]
+    i, n = 0, len(pat)
+
+    def items():
+        return groups[-1]
+
+    def at_start():
+        it = items()
+        return not it or it[-1] is _ALT or it[-1][1] == "anchor"
+
+    while i < n:
+        c = pat[i]
+        i += 1
+        if c == "\\":
+            if i >= n:
+                raise ConversionError("trailing backslash")
+            c = pat[i]
+            i += 1
+            if c == "(":
+                groups.append([])
+            elif c == ")":
+                if len(groups) == 1:
+                    raise ConversionError("unmatched \\)")
+                inner = groups.pop()
+                items().append((("(" if capture else "(?:") + _join(inner) + ")", "atom"))
+            elif c == "|":
+                items().append(_ALT)
+            elif c in "123456789":
+                if not capture:
+                    raise ConversionError(f"back-reference \\{c} in a pattern without groups")
+                items().append(("\\" + c, "atom"))
+            elif c in "wWsS":
+                items().append(("\\" + c, "atom"))
+            elif c in "<>bB`'":
+                items().append(({"<": r"\b(?=\w)", ">": r"\b(?<=\w)", "b": r"\b", "B": r"\B",
+                                 "`": r"\A", "'": r"\z"}[c], "anchor"))
+            else:
+                items().append((_lit(c), "atom"))
+        elif c in "*+?":
+            if at_start():
+                items().append((_lit(c), "atom"))
+            else:
+                text, kind = items()[-1]
+                if kind == "quantified":  # "a+?" is (a+)?, as glibc parses it
+                    text = "(?:" + text + ")"
+                items()[-1] = (text + c, "quantified")
+        elif c == "^":
+            if not items() or items()[-1] is _ALT:
+                items().append(("^", "anchor"))
+            else:
+                items().append(("\\^", "atom"))
+        elif c == "$":
+            if i == n or pat.startswith("\\)", i) or pat.startswith("\\|", i):
+                items().append((r"\z", "anchor"))
+            else:
+                items().append(("\\$", "atom"))
+        elif c == ".":
+            items().append((".", "atom"))
+        elif c == "[":
+            text, i = _parse_bracket(pat, i)
+            items().append((text, "atom"))
+        else:
+            items().append((_lit(c), "atom"))
+    if len(groups) > 1:
+        raise ConversionError("unmatched \\(")
+    return _join(groups[0])
+
+
+def emacs_group_count(pat):
+    count, i = 0, 0
+    while i < len(pat):
+        if pat[i] == "\\":
+            count += pat[i + 1:i + 2] == "("
+            i += 2
+        elif pat[i] == "[":
+            _, i = _parse_bracket(pat, i + 1)
+        else:
+            i += 1
+    return count
+
+
+def _pcre_scan(pat, on_group):
+    """Copies a PCRE pattern, calling on_group(pattern, index of '(') for each capturing group,
+    which returns the replacement text and the index to continue at."""
+    out, i, n = [], 0, len(pat)
+    while i < n:
+        c = pat[i]
+        if c == "\\":
+            if pat.startswith("\\Q", i):
+                end = pat.find("\\E", i + 2)
+                end = n if end < 0 else end + 2
+                out.append(pat[i:end])
+                i = end
+            else:
+                out.append(pat[i:i + 2])
+                i += 2
+        elif c == "[":
+            j = i + 1
+            if j < n and pat[j] == "^":
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                if pat[j] == "\\":
+                    j += 2
+                elif pat.startswith("[:", j):
+                    end = pat.find(":]", j + 2)
+                    j = n if end < 0 else end + 2
+                else:
+                    j += 1
+            out.append(pat[i:j + 1])
+            i = j + 1
+        elif c == "(" and not pat.startswith("(?", i) and not pat.startswith("(*", i):
+            text, i = on_group(pat, i)
+            out.append(text)
+        elif c == "(" and (pat.startswith("(?<", i) and pat[i + 3:i + 4] not in ("=", "!")
+                           or pat.startswith("(?P<", i) or pat.startswith("(?'", i)):
+            text, i = on_group(pat, i)
+            out.append(text)
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def pcre_noncapturing(pat):
+    """A PCRE pattern (a classic Gateway built with USE_PCRE2) with its capturing groups made
+    non-capturing, as this gateway requires for ALLOW and DENY."""
+    if any(pat.startswith(r, i) for i in range(len(pat)) for r in ("\\g", "\\k")) or any(
+            pat[i] == "\\" and pat[i + 1:i + 2].isdigit() and pat[i + 1] != "0"
+            for i in range(len(pat) - 1)):
+        raise ConversionError("back-reference in a pattern without groups")
+
+    def group(p, i):
+        if p.startswith("(?P<", i):
+            return "(?:", p.index(">", i) + 1
+        if p.startswith("(?<", i):
+            return "(?:", p.index(">", i) + 1
+        if p.startswith("(?'", i):
+            return "(?:", p.index("'", i + 3) + 1
+        return "(?:", i + 1
+
+    return _pcre_scan(pat, group)
+
+
+def pcre_group_count(pat):
+    count = [0]
+
+    def group(p, i):
+        count[0] += 1
+        return "(", i + 1
+
+    _pcre_scan(pat, group)
+    return count[0]
+
+
+def convert_pattern(pat, capture, pcre, neg_regexp):
+    negate = neg_regexp and pat.startswith("!")
+    if negate:
+        pat = pat[1:]
+        capture = False
+    if pcre:
+        out = pat if capture else pcre_noncapturing(pat)
+    else:
+        out = emacs_to_pcre(pat, capture)
+    if negate:
+        out = "(?!(?:" + out + ")\\z).*"
+    return out
+
+
+def convert_target(target, groups):
+    """A classic ALIAS target (\\0 to \\9 group references, a backslash before any other
+    character dropped) in this gateway's pvlist dialect (\\N, as many digits as follow, any
+    other backslash literal, $ literal). Returns (target, notes)."""
+    parts, notes, i = [], [], 0
+    while i < len(target):
+        c = target[i]
+        if c == "\\" and i + 1 < len(target):
+            d = target[i + 1]
+            i += 2
+            if d.isdigit():
+                n = int(d)
+                if n == 0:
+                    raise ConversionError("\\0 (the whole name) in an ALIAS target")
+                if n > groups:
+                    notes.append(f"\\{n} refers to no group, which gave an empty string: dropped")
+                    continue
+                parts.append(("group", n))
+            else:
+                parts.append(("lit", d))
+        else:
+            parts.append(("lit", c))
+            i += 1
+    out = []
+    for k, (kind, value) in enumerate(parts):
+        nxt = parts[k + 1] if k + 1 < len(parts) else None
+        if kind == "group":
+            if nxt and nxt[0] == "lit" and nxt[1].isdigit():
+                raise ConversionError(f"\\{value} followed by a digit in an ALIAS target")
+            out.append(f"\\{value}")
+        else:
+            if value == "\\" and nxt and nxt[0] == "group":
+                raise ConversionError("a backslash before \\N in an ALIAS target")
+            out.append(value)
+    return "".join(out), notes
+
+
+def convert_pvlist(text, pcre=False, neg_regexp=False, source="pvlist"):
+    """Converts a classic pvlist; returns (lines of this gateway's pvlist, notes)."""
+    entries, notes = [], []
+    deny_first = False
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        where = f"{source}:{lineno}"
+        line = raw.split("#", 1)[0]
+        tok = line.split()
+        if not tok:
+            continue
+        if len(tok) < 2:
+            notes.append(f"{where}: missing command, line ignored (as by the classic Gateway)")
+            continue
+        pattern, cmd, args = tok[0], tok[1].upper(), tok[2:]
+        if cmd == "ORDER":
+            order = [a.upper() for a in " ".join(args).replace(",", " ").split()]
+            if order[:2] == ["ALLOW", "DENY"]:
+                deny_first = False
+            elif order[:2] == ["DENY", "ALLOW"]:
+                deny_first = True
+            else:
+                notes.append(f"{where}: invalid evaluation order, line ignored")
+            continue
+        try:
+            if cmd == "DENY":
+                hosts = " ".join(args).replace(",", " ").split()
+                if hosts and hosts[0].upper() == "FROM":
+                    hosts = hosts[1:]
+                entries.append(("deny", where, convert_pattern(pattern, False, pcre, neg_regexp),
+                                hosts, raw.strip()))
+            elif cmd in ("ALLOW", "ALIAS", "PATTERN", "PV"):
+                target = None
+                if cmd == "ALIAS":
+                    if not args:
+                        notes.append(f"{where}: ALIAS without a PV name, line ignored")
+                        continue
+                    target, args = args[0], args[1:]
+                asg = args[0] if args else "DEFAULT"
+                asl = 1
+                if len(args) > 1:
+                    try:
+                        asl = parse_int(args[1])
+                    except ValueError:
+                        asl = 1
+                if target is None:
+                    words = [convert_pattern(pattern, False, pcre, neg_regexp), "ALLOW"]
+                else:
+                    converted = convert_pattern(pattern, True, pcre, neg_regexp)
+                    groups = (0 if neg_regexp and pattern.startswith("!") else
+                              pcre_group_count(pattern) if pcre else emacs_group_count(pattern))
+                    target, tnotes = convert_target(target, groups)
+                    notes.extend(f"{where}: {t}" for t in tnotes)
+                    words = [converted, "ALIAS", target]
+                entries.append(("allow", where, words + [asg, str(asl)], None, raw.strip()))
+            else:
+                notes.append(f"{where}: invalid command '{tok[1]}', line ignored")
+        except ConversionError as e:
+            raise ConversionError(f"{where}: {e}: {raw.strip()}") from None
+    lines = ["EVALUATION ORDER ALLOW, DENY"]
+    for kind, where, value, hosts, original in entries:
+        if kind == "deny":
+            if deny_first and not hosts:
+                notes.append(f"{where}: DENY dropped: with EVALUATION ORDER DENY, ALLOW the "
+                             "classic Gateway didn't use it")
+                continue
+            lines.append(f"# {original}")
+            lines.append(" ".join([value, "DENY"] + (["FROM"] + hosts if hosts else [])))
+        else:
+            lines.append(f"# {original}")
+            lines.append(" ".join(value))
+    return lines, notes
+
+
+# --- command line and environment -> configuration --------------------------------------
+
+def env_flag(value, default=True):
+    """libca's/PCAS's yes/no environment variables: only "no" (any case) is false."""
+    if value is None or value == "":
+        return default
+    return value.strip().lower() != "no"
+
+
+def env_port(env, name):
+    value = env.get(name)
+    if not value:
+        return None
+    try:
+        return parse_int(value.strip())
+    except ValueError:
+        return None
+
+
+def convert(v2, wrapper, env, home, config_dir):
+    """Returns (files: {name: text}, notes); paths in them are absolute, based on `home`,
+    and on `config_dir`, where the files go."""
+    notes = []
+    pcre = bool(wrapper.get("--pcre"))
+    neg = bool(wrapper.get("--neg-regexp"))
+
+    def path(p):
+        return os.path.normpath(os.path.join(home, p))
+
+    # Upstream: -cip sets EPICS_CA_ADDR_LIST and EPICS_CA_AUTO_ADDR_LIST=NO, -cport
+    # EPICS_CA_SERVER_PORT.
+    ca_env = dict(env)
+    if "-cip" in v2:
+        ca_env["EPICS_CA_ADDR_LIST"] = v2["-cip"]
+        ca_env["EPICS_CA_AUTO_ADDR_LIST"] = "NO"
+    if "-cport" in v2:
+        ca_env["EPICS_CA_SERVER_PORT"] = str(v2["-cport"])
+    client_port = env_port(ca_env, "EPICS_CA_SERVER_PORT") or CA_DEFAULT_PORT
+    client = {
+        "name": "upstream",
+        "addrlist": ca_env.get("EPICS_CA_ADDR_LIST", "").split(),
+        "autoaddrlist": env_flag(ca_env.get("EPICS_CA_AUTO_ADDR_LIST")),
+        "serverport": client_port,
+    }
+
+    # Downstream (PCAS): EPICS_CAS_* settings, else the EPICS_CA_* ones -- including those set
+    # by -cip and -cport, as the classic Gateway set them in its own environment.
+    if "-sip" in v2:
+        interfaces = [v2["-sip"]]
+    else:
+        interfaces = ca_env.get("EPICS_CAS_INTF_ADDR_LIST", "").split() or ["0.0.0.0"]
+    server_port = (v2.get("-sport") or env_port(ca_env, "EPICS_CAS_SERVER_PORT")
+                   or env_port(ca_env, "EPICS_CA_SERVER_PORT") or CA_DEFAULT_PORT)
+    if "-cport" in v2 and "-sport" not in v2 and not env_port(env, "EPICS_CAS_SERVER_PORT"):
+        notes.append(f"-cport {v2['-cport']} without -sport: the gateway also serves on port "
+                     f"{server_port}, as the classic Gateway did")
+    if "EPICS_CAS_BEACON_ADDR_LIST" in ca_env:
+        beacons = ca_env["EPICS_CAS_BEACON_ADDR_LIST"].split()
+    else:
+        beacons = ca_env.get("EPICS_CA_ADDR_LIST", "").split()
+        if beacons:
+            notes.append("beacons go to EPICS_CA_ADDR_LIST" + (" (-cip)" if "-cip" in v2 else "")
+                         + ", as with the classic Gateway, since EPICS_CAS_BEACON_ADDR_LIST is "
+                         "not set: set it to the clients' networks")
+    if "EPICS_CAS_AUTO_BEACON_ADDR_LIST" in ca_env:
+        auto_beacons = env_flag(ca_env["EPICS_CAS_AUTO_BEACON_ADDR_LIST"])
+    else:
+        auto_beacons = env_flag(ca_env.get("EPICS_CA_AUTO_ADDR_LIST"))
+    ignore = (v2["-signore"] if "-signore" in v2
+              else ca_env.get("EPICS_CAS_IGNORE_ADDR_LIST", "")).split()
+
+    server = {"name": "downstream", "clients": ["upstream"], "interface": interfaces,
+              "serverport": server_port, "addrlist": beacons, "autoaddrlist": auto_beacons}
+    if ignore:
+        server["ignoreaddr"] = ignore
+    prefix = v2.get("-prefix") or os.uname().nodename or "gateway"
+    server["statusprefix"] = prefix + ":"
+
+    # Files: the defaults are gateway.access/gateway.pvlist/gateway.command, if they exist in
+    # the home directory.
+    access = v2.get("-access") or ("gateway.access" if os.path.exists(path("gateway.access"))
+                                   else None)
+    if access:
+        if os.path.isfile(path(access)):
+            server["access"] = path(access)
+        else:
+            notes.append(f"access file {path(access)} not found: no access security "
+                         "(the classic Gateway used default rules, allowing everything)")
+    pvlist = v2.get("-pvlist") or ("gateway.pvlist" if os.path.exists(path("gateway.pvlist"))
+                                   else None)
+    if pvlist:
+        try:
+            with open(path(pvlist), encoding="latin-1") as f:
+                text = f.read()
+        except OSError as e:
+            raise ConversionError(f"cannot read pvlist {path(pvlist)}: {e.strerror}") from None
+        lines, pnotes = convert_pvlist(text, pcre, neg, os.path.basename(pvlist))
+        notes.extend(pnotes)
+        header = [f"# Converted by gateway-v2 from {path(pvlist)}",
+                  "# (each route below its original line, given as a comment)"]
+    else:
+        lines = ["EVALUATION ORDER ALLOW, DENY", ".* ALLOW DEFAULT 1"]
+        header = ["# gateway-v2: no pvlist, the classic Gateway's default"]
+    files = {"gateway.pvlist": "\n".join(header + lines) + "\n"}
+    server["pvlist"] = "gateway.pvlist"
+
+    config = {"version": 2, "clients": [client], "servers": [server]}
+    if v2.get("-ro"):
+        config["readOnly"] = True
+
+    startup = [f"gateLoadConfig {quote_iocsh(os.path.join(config_dir, 'gateway.json'))}"]
+    for option, command in (("-inactive_timeout", "gateSetInactiveTimeout"),
+                            ("-dead_timeout", "gateSetDeadTimeout"),
+                            ("-disconnect_timeout", "gateSetDisconnectTimeout"),
+                            ("-reconnect_inhibit", "gateSetReconnectInhibit")):
+        if option in v2:
+            startup.append(f"{command} {v2[option]}")
+    if "-putlog" in v2:
+        startup.append(f"gateLoadPutLogFile {quote_iocsh(path(v2['-putlog']))}")
+    if "-caputlogjson" in v2:
+        startup.append(f"gateLoadPutLogJson {quote_iocsh(v2['-caputlogjson'])} 1 0")
+    elif "-caputlog" in v2:
+        startup.append(f"gateLoadPutLogText {quote_iocsh(v2['-caputlog'])} 1 0")
+    startup.append("gateStart")
+
+    for option, why in (
+            ("-connect_timeout", "a search is answered as soon as the PV is connected"),
+            ("-mask", "subscriptions to IOCs follow the clients' event masks"),
+            ("-archive", "subscriptions to IOCs follow the clients' event masks"),
+            ("-no_cache", "the cache is always up to date"),
+            ("-command", "use the gateway's shell (gateRouteReport, gateLoadAccess, ...)"),
+            ("-report", "use the gateway's shell (gateRouteReport, gateQueueReport, casr)"),
+            ("-debug", "no debug levels")):
+        if option in v2:
+            notes.append(f"{option} ignored: {why}")
+    command = v2.get("-command") or ("gateway.command" if os.path.exists(path("gateway.command"))
+                                     else None)
+    if command and "-command" not in v2:
+        notes.append("gateway.command ignored: there is no command file; use the gateway's shell")
+
+    files["gateway.json"] = json.dumps(config, indent=2) + "\n"
+    files["st.cmd"] = "\n".join(
+        ["# Converted by gateway-v2 from the classic Gateway command line:",
+         "#   " + " ".join(shlex.quote(a) for a in sys.argv[1:])]
+        + (["#", "# Notes:"] + [f"#   {n}" for n in notes] if notes else [])
+        + [""] + startup) + "\n"
+    return files, notes
+
+
+def quote_iocsh(word):
+    return '"' + word.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+# --- running -----------------------------------------------------------------------------
+
+def say(msg):
+    sys.stderr.write(f"{time.strftime('%b %d %H:%M:%S')} gateway-v2: {msg}\n")
+    sys.stderr.flush()
+
+
+def rotate(filename):
+    """The classic Gateway's log rotation: a non-empty file is renamed to <file>.<time>."""
+    try:
+        if os.path.getsize(filename) > 0:
+            os.rename(filename, f"{filename}.{int(time.time())}")
+    except OSError:
+        pass
+
+
+def drop_privileges(v2):
+    uid, gid = v2.get("-uid"), v2.get("-gid")
+    if uid is None and gid is None:
+        return
+    if os.geteuid() == 0:
+        os.setgroups([gid] if gid is not None else [])
+    if gid is not None:
+        os.setgid(gid)
+    if uid is not None:
+        os.setuid(uid)
+
+
+def write_scripts(home, wrapper_pid, gateway_pid, server_mode):
+    """gateway.killer stops everything; gateway.restart restarts the gateway (server mode)."""
+    target = "the server (restarting the gateway)" if server_mode else "the gateway"
+    with open(os.path.join(home, "gateway.killer"), "w") as f:
+        f.write(f"#!/bin/sh\n# Stops {target}: gateway-v2 (pid {wrapper_pid}) and the gateway "
+                f"(pid {gateway_pid}).\nkill {wrapper_pid}\n")
+    with open(os.path.join(home, "gateway.restart"), "w") as f:
+        f.write(f"#!/bin/sh\n# Ends the gateway (pid {gateway_pid})"
+                + (", which the server then starts again" if server_mode else "") +
+                f".\nkill {gateway_pid}\n")
+    for name in ("gateway.killer", "gateway.restart"):
+        os.chmod(os.path.join(home, name), 0o755)
+
+
+def run(v2, wrapper, gateway, config_dir, home):
+    server_mode = bool(v2.get("-server"))
+    if server_mode:
+        if os.fork() > 0:
+            os._exit(0)  # the classic Gateway's server mode: the command returns at once
+        os.setsid()
+    log = v2.get("-log") or ("gateway.log" if server_mode else None)
+    if log:
+        log = os.path.join(home, log)
+        rotate(log)
+        if "-putlog" in v2:
+            rotate(os.path.join(home, v2["-putlog"]))
+        fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o644)
+        os.dup2(fd, 1)
+        os.dup2(fd, 2)
+        os.close(fd)
+        sys.stdout = os.fdopen(1, "w", buffering=1)
+        sys.stderr = os.fdopen(2, "w", buffering=1)
+
+    stopping = [False]
+    child = [None]
+
+    def stop(signum, _frame):
+        stopping[0] = True
+        if child[0] and child[0].poll() is None:
+            child[0].send_signal(signal.SIGTERM)  # the gateway's orderly exit
+
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, stop)
+
+    starts, last_start = [], 0.0
+    while True:
+        now = time.time()
+        if server_mode:
+            starts = [t for t in starts if now - t < RESTART_INTERVAL]
+            if len(starts) >= NRESTARTS:
+                say(f"too many [{len(starts) + 1}] restarts in the last {RESTART_INTERVAL} "
+                    "seconds, giving up")
+                return 1
+            if now - last_start < RESTART_DELAY:
+                time.sleep(RESTART_DELAY)
+        last_start = time.time()
+        starts.append(last_start)
+        # The gateway exits when its standard input closes: keep a pipe to it open.
+        child[0] = subprocess.Popen([gateway, os.path.join(config_dir, "st.cmd")],
+                                    stdin=subprocess.PIPE, cwd=config_dir)
+        say(f"started {gateway} (pid {child[0].pid}) with {config_dir}/st.cmd")
+        if not v2.get("-no_scripts"):
+            write_scripts(home, os.getpid(), child[0].pid, server_mode)
+        if stopping[0]:
+            child[0].send_signal(signal.SIGTERM)
+        while True:
+            try:
+                status = child[0].wait()
+                break
+            except InterruptedError:
+                continue
+        say(f"gateway (pid {child[0].pid}) ended with status {status}")
+        if not server_mode or stopping[0]:
+            return status if status >= 0 else 128 - status
+
+
+def main(argv):
+    try:
+        v2, wrapper = parse_args(argv)
+    except UsageError as e:
+        sys.stderr.write(f"gateway-v2: {e}\n\n{__doc__.strip()}\n")
+        return 2
+    if v2.get("-help"):
+        print(__doc__.strip())
+        print("\nClassic Gateway options:\n  " + "\n  ".join(
+            name + ("" if kind == "flag" else f" <{kind}>") for name, kind in V2_OPTIONS))
+        return 0
+
+    drop_privileges(v2)
+    home = v2.get("-home") or os.environ.get("GATEWAY_HOME")
+    if home:
+        os.chdir(home)
+    home = os.getcwd()
+
+    config_dir = os.path.abspath(wrapper.get("--config-dir") or os.path.join(home, "gateway-v3"))
+    try:
+        files, notes = convert(v2, wrapper, os.environ, home, config_dir)
+    except ConversionError as e:
+        sys.stderr.write(f"gateway-v2: {e}\n")
+        return 1
+    os.makedirs(config_dir, exist_ok=True)
+    for name, text in files.items():
+        with open(os.path.join(config_dir, name), "w") as f:
+            f.write(text)
+    for note in notes:
+        say(note)
+    say(f"configuration written to {config_dir}")
+    if wrapper.get("--convert-only"):
+        return 0
+
+    gateway = wrapper.get("--gateway") or os.path.join(
+        os.path.dirname(os.path.realpath(__file__)), "gateway")
+    if not os.access(gateway, os.X_OK):
+        sys.stderr.write(f"gateway-v2: gateway executable {gateway} not found (--gateway)\n")
+        return 1
+    if wrapper.get("--shell"):
+        if v2.get("-server") or v2.get("-log"):
+            sys.stderr.write("gateway-v2: --shell can't be used with -server or -log\n")
+            return 2
+        os.chdir(config_dir)
+        os.execv(gateway, [gateway, os.path.join(config_dir, "st.cmd")])
+    return run(v2, wrapper, gateway, config_dir, home)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
