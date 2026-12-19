@@ -36,6 +36,11 @@ What to watch
    The load.
    Compare them with the gateway host's network capacity.
 
+``searchRate``
+   The search traffic the gateway gets.
+   A high rate that doesn't go down means that clients keep searching for names nobody serves:
+   look for misconfigured clients, as for a large ``pvtotal``.
+
 ``queueDepth``, ``queueDropped``
    Whether all clients keep up.
    ``queueDropped`` should not grow.

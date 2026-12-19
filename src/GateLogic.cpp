@@ -409,6 +409,10 @@ struct GateStatEntry {
     std::string name;
     std::function<double()> getter;
     bool isDouble = false; // false: DBF_LONG counter; true: DBF_DOUBLE rate (Hz or bytes/sec)
+    // A DBF_STRING constant instead, `text`: the "<name>.DESC" companion of each statistics
+    // PV, as the old Gateway served (StripTool legends, PV info dialogs, caget pv.DESC).
+    bool isString = false;
+    std::string text;
     std::string units;     // only consulted for GR_*/CTRL_* requests of a rate entry
     short precision = 0;   // ditto
     std::string asg;       // the access security group of asMember
@@ -484,6 +488,9 @@ struct RateCounters {
 };
 static RateCounters g_upstreamRate;   // events/bytes received from upstream IOCs
 static RateCounters g_downstreamRate; // events/bytes posted to downstream clients
+// Searches answered (gate_channel_exists(), UDP and TCP, found or not; bytes unused): the old
+// Gateway's existTestRate, which counted every pvExistTest() call the same way.
+static RateCounters g_searchRate;
 
 static const double RATE_STATS_INTERVAL = 2.0; // seconds, matches old code's typical period
 
@@ -506,6 +513,7 @@ public:
         if (dt > 0) {
             g_upstreamRate.tick(dt);
             g_downstreamRate.tick(dt);
+            g_searchRate.tick(dt);
             notify_stats_changed();
         }
         return expireStatus(epicsTimerNotify::restart, RATE_STATS_INTERVAL);
@@ -1864,6 +1872,7 @@ void* gate_create_channel_for_client(const char* name, unsigned int local, unsig
 // A channel created here that no claim ever binds is removed by the sweep once nobody has
 // searched for it for gateSetUnsubscribeDelay seconds; no subscription is made before a claim.
 int gate_channel_exists(const char* name, unsigned int local, unsigned short localPort, unsigned int peer) {
+    g_searchRate.record(0);
     GateServer* srv = server_for_local(local, localPort);
     if (!srv) return 0;
     if (find_stat(srv, name)) return 1;
@@ -1915,10 +1924,13 @@ void gate_wait_channel_ready(void* handle) {
 // is told the record's real type/array size instead of a hardcoded DBR_DOUBLE/1, which broke
 // every non-double and every array/waveform PV (clients that promote their request type from
 // the reported native type, e.g. pyepics, would ask for the wrong representation entirely).
-// Statistics PVs (gateInitStats) are always a scalar DBF_LONG counter or (for the rate
-// entries) a DBF_DOUBLE -- there's no upstream chid to ask.
+// Statistics PVs (gateInitStats) are always a scalar DBF_LONG counter, (for the rate
+// entries) a DBF_DOUBLE or (for the .DESC entries) a DBF_STRING -- there's no upstream chid to ask.
 int gate_native_ca_type(void* handle) {
-    if (is_stat_handle(handle)) return ((GateStatEntry*)handle)->isDouble ? DBR_DOUBLE : DBR_LONG;
+    if (is_stat_handle(handle)) {
+        const GateStatEntry* stat = (const GateStatEntry*)handle;
+        return stat->isString ? DBR_STRING : stat->isDouble ? DBR_DOUBLE : DBR_LONG;
+    }
     GateChannel* gchan = ((GateView*)handle)->chan.get();
     if (!gchan->caChid || ca_state(gchan->caChid) != cs_conn) return -1;
     return ca_field_type(gchan->caChid);
@@ -2032,6 +2044,12 @@ int gate_get_count(void* handle, int buffer_type, void* pbuffer, long* nRequest,
         GateStaticMeta meta;
         meta.precision = stat->precision;
         strncpy(meta.units, stat->units.c_str(), sizeof(meta.units) - 1);
+        if (stat->isString) {
+            char value[MAX_STRING_SIZE] = {};
+            strncpy(value, stat->text.c_str(), sizeof(value) - 1);
+            return gate_format_response(G_S_DBF_STRING, buffer_type, pbuffer, nRequest, 1,
+                                         0, 0, stamp, value, meta);
+        }
         if (stat->isDouble) {
             epicsFloat64 value = v;
             return gate_format_response(G_S_DBF_DOUBLE, buffer_type, pbuffer, nRequest, 1,
@@ -2847,9 +2865,8 @@ extern "C++" bool gate_init_stats(const std::string& server, const std::string& 
     if (!srv) { err = "unknown server '" + server + "'"; return false; }
     if (prefix.empty()) { err = "empty statistics prefix"; return false; }
     std::string ag = as_group.empty() ? "DEFAULT" : as_group;
-    auto add = [&](const char* suffix, std::function<double()> getter,
-                    bool isDouble = false, const char* units = "", short precision = 0) {
-        std::string full = prefix + suffix;
+    // Registers (or, for a prefix another server already uses, shares) one entry.
+    auto reg = [&](const std::string& full, std::function<void(GateStatEntry&)> init) {
         {
             std::lock_guard<std::mutex> lock(statEntriesMutex);
             auto it = statEntries.find(full);
@@ -2861,10 +2878,7 @@ extern "C++" bool gate_init_stats(const std::string& server, const std::string& 
         // Not std::make_unique: that is C++14, and CI builds this with -std=c++11.
         std::unique_ptr<GateStatEntry> entry(new GateStatEntry());
         entry->name = full;
-        entry->getter = std::move(getter);
-        entry->isDouble = isDouble;
-        entry->units = units;
-        entry->precision = precision;
+        init(*entry);
         entry->servers.insert(srv);
         entry->asg = ag;
         long as_status = asAddMember(&entry->asMember, ag.c_str());
@@ -2879,6 +2893,24 @@ extern "C++" bool gate_init_stats(const std::string& server, const std::string& 
         std::lock_guard<std::mutex> lock(statEntriesMutex);
         statEntries[full] = std::move(entry);
     };
+    // A statistics PV "<prefix><suffix>", plus its "<prefix><suffix>.DESC" (`desc`, at most
+    // 39 characters, as a record's DESC field), which the old Gateway served too.
+    auto add = [&](const char* suffix, const char* desc, std::function<double()> getter,
+                    bool isDouble = false, const char* units = "", short precision = 0) {
+        std::string full = prefix + suffix;
+        reg(full, [&](GateStatEntry& e) {
+            e.getter = std::move(getter);
+            e.isDouble = isDouble;
+            e.units = units;
+            e.precision = precision;
+        });
+        reg(full + ".DESC", [&](GateStatEntry& e) {
+            e.getter = []{ return 0.0; };
+            e.lastValue = 0; // constant: notify_stats_changed() never sees a change
+            e.isString = true;
+            e.text = desc;
+        });
+    };
     // "vctotal" is a count of Virtual Connection *objects* (one per downstream client's claim
     // on one PV), not of raw TCP connections -- it equals "active" (the PV-count) except when
     // more than one client claims the same PV, in which case vctotal > active. See
@@ -2886,38 +2918,45 @@ extern "C++" bool gate_init_stats(const std::string& server, const std::string& 
     // same distinction. Deliberately excludes any client's connections to the statistics PVs
     // themselves (GateStatEntry has no downstreamRefs at all), so merely querying
     // gwtest:vctotal never perturbs its own answer.
-    add("vctotal", []{ return (double)sum_channels([](GateChannel* c){
+    // The descriptions of the old Gateway's PVs are the old Gateway's.
+    add("vctotal", "Total VCs", []{ return (double)sum_channels([](GateChannel* c){
         return (long)c->downstreamRefs.load(std::memory_order_relaxed);
     }); });
-    add("pvtotal", []{ return (double)count_channels([](GateChannel*){ return true; }); });
-    add("connected", []{ return (double)count_channels([](GateChannel* c){
+    add("pvtotal", "Total PVs", []{ return (double)count_channels([](GateChannel*){ return true; }); });
+    add("connected", "Connected PVs", []{ return (double)count_channels([](GateChannel* c){
         return c->caChid && ca_state(c->caChid) == cs_conn;
     }); });
-    add("active", []{ return (double)count_channels([](GateChannel* c){
+    add("active", "Active PVs", []{ return (double)count_channels([](GateChannel* c){
         return c->caChid && ca_state(c->caChid) == cs_conn && c->downstreamRefs.load(std::memory_order_relaxed) > 0;
     }); });
-    add("inactive", []{ return (double)count_channels([](GateChannel* c){
+    add("inactive", "Inactive PVs", []{ return (double)count_channels([](GateChannel* c){
         return c->caChid && ca_state(c->caChid) == cs_conn && c->downstreamRefs.load(std::memory_order_relaxed) == 0;
     }); });
     // Two pairs, each upstream (gateway<-IOC) + downstream (gateway->client): one pair counts
     // updates (events/sec), the other counts volume (bytes/sec of each event's raw
     // DBR_TIME_<native> payload) -- see RateCounters' comment for exactly what's counted where.
-    add("upstreamEventRate", []{ return g_upstreamRate.eventRate.load(std::memory_order_relaxed); },
-        true, "Hz", 2);
-    add("downstreamEventRate", []{ return g_downstreamRate.eventRate.load(std::memory_order_relaxed); },
-        true, "Hz", 2);
-    add("upstreamVolumeRate", []{ return g_upstreamRate.byteRate.load(std::memory_order_relaxed); },
-        true, "B/s", 1);
-    add("downstreamVolumeRate", []{ return g_downstreamRate.byteRate.load(std::memory_order_relaxed); },
-        true, "B/s", 1);
+    add("upstreamEventRate", "Upstream Event Rate",
+        []{ return g_upstreamRate.eventRate.load(std::memory_order_relaxed); }, true, "Hz", 2);
+    add("downstreamEventRate", "Downstream Event Rate",
+        []{ return g_downstreamRate.eventRate.load(std::memory_order_relaxed); }, true, "Hz", 2);
+    add("upstreamVolumeRate", "Upstream Volume Rate",
+        []{ return g_upstreamRate.byteRate.load(std::memory_order_relaxed); }, true, "B/s", 1);
+    add("downstreamVolumeRate", "Downstream Volume Rate",
+        []{ return g_downstreamRate.byteRate.load(std::memory_order_relaxed); }, true, "B/s", 1);
+    // Searches from clients, the old Gateway's existTestRate.
+    add("searchRate", "Search Rate",
+        []{ return g_searchRate.eventRate.load(std::memory_order_relaxed); }, true, "Hz", 2);
     // Downstream delivery queues (see GateClientQueue): depth/bytes are the live totals summed
     // over every connected client's queue, dropped is cumulative since startup. A persistently
     // non-zero depth or a climbing "queueDropped" is the signal that some client can't keep up.
-    add("queueDepth", []{ return (double)g_qDepth.load(std::memory_order_relaxed); });
-    add("queueBytes", []{ return (double)g_qBytes.load(std::memory_order_relaxed); }, false, "B");
-    add("queueMaxDepth", []{ return (double)g_qDepthHigh.load(std::memory_order_relaxed); });
-    add("queueMaxBytes", []{ return (double)g_qBytesHigh.load(std::memory_order_relaxed); }, false, "B");
-    add("queueDropped", []{
+    add("queueDepth", "Queued Updates", []{ return (double)g_qDepth.load(std::memory_order_relaxed); });
+    add("queueBytes", "Queued Bytes", []{ return (double)g_qBytes.load(std::memory_order_relaxed); },
+        false, "B");
+    add("queueMaxDepth", "Max. Queued Updates",
+        []{ return (double)g_qDepthHigh.load(std::memory_order_relaxed); });
+    add("queueMaxBytes", "Max. Queued Bytes",
+        []{ return (double)g_qBytesHigh.load(std::memory_order_relaxed); }, false, "B");
+    add("queueDropped", "Dropped Updates", []{
         return (double)(g_qDroppedOldest.load(std::memory_order_relaxed) +
                         g_qDroppedNewest.load(std::memory_order_relaxed));
     });

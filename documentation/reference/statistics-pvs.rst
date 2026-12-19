@@ -25,6 +25,10 @@ Properties
 * Values are computed when read.
   Rates are computed every 2 seconds.
   Monitors get an update whenever a value changes.
+* Each has a description, a ``DBF_STRING`` PV named by appending ``.DESC``,
+  as an IOC's records have:
+  ``gw:pvtotal.DESC`` reads ``Total PVs``.
+  Tools such as strip charts and PV info dialogs show it.
 
 Counts
 ------
@@ -70,6 +74,11 @@ All rates are of type ``DBF_DOUBLE``.
 ``downstreamVolumeRate`` (B/s)
    Bytes of data sent in updates to clients.
 
+``searchRate`` (Hz)
+   Searches received from clients, for any name,
+   also those that the gateway doesn't find or that its routes deny.
+   It shows the Channel Access search traffic on the networks of the GW Servers.
+
 The two directions can differ for more reasons than the number of clients:
 a client monitoring with an event mask other than the gateway's own (value and alarm)
 causes a second subscription at the IOC,
@@ -106,6 +115,7 @@ Compared to the |v2|
 --------------------
 
 ``vctotal``, ``pvtotal``, ``connected``, ``active`` and ``inactive`` mean what they meant in the |v2|.
+Their ``.DESC`` PVs have the |v2|'s descriptions.
 The other |v2| PVs map as follows:
 
 .. list-table::
@@ -122,7 +132,9 @@ The other |v2| PVs map as follows:
      - ``upstreamEventRate``
    * - ``clientPostRate``, ``serverPostRate``
      - ``downstreamEventRate`` comes closest
-   * - ``existTestRate``, ``serverEventRate``, ``loopRate``, ``cpuFract``, ``load``, ``fd``
+   * - ``existTestRate``
+     - ``searchRate``
+   * - ``serverEventRate``, ``loopRate``, ``cpuFract``, ``load``, ``fd``
      - none
    * - ``commandFlag``, ``report1Flag`` … ``report3Flag``, ``newAsFlag``, ``quitFlag``, ``quitServerFlag``
      - none: use the gateway's shell
