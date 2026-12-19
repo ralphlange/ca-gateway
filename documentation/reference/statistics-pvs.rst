@@ -4,8 +4,8 @@ Statistics PVs
 ==============
 
 The gateway serves PVs with statistics about itself.
-They are created per server,
-by the server's ``statusprefix`` in the :doc:`configuration file <configuration-file>`
+They are created per Gateway Server,
+by the GW Server's ``statusprefix`` in the :doc:`configuration file <configuration-file>`
 or by the ``gateInitStats`` command,
 and are named by the prefix followed by the names below.
 With prefix ``gw:``, for example, the PV names are ``gw:pvtotal``, ``gw:connected`` and so on.
@@ -13,15 +13,15 @@ With prefix ``gw:``, for example, the PV names are ``gw:pvtotal``, ``gw:connecte
 Properties
 ----------
 
-* They are visible only on the servers they were created for.
-  Several servers may use the same prefix.
+* They are visible only on the GW Servers they were created for.
+  Several GW Servers may use the same prefix.
 * They don't go through the routes:
   ``DENY`` routes don't hide them, and they need no ``ALLOW`` route.
 * They belong to the access security group given to ``gateInitStats``
   (``DEFAULT`` when created through ``statusprefix``).
 * They are read-only.
 * Their values are always about the whole gateway,
-  whichever server they are read through.
+  whichever GW Server they are read through.
 * Values are computed when read.
   Rates are computed every 2 seconds.
   Monitors get an update whenever a value changes.
@@ -30,8 +30,8 @@ Counts
 ------
 
 All counts are of type ``DBF_LONG``.
-"Channel" here means one upstream PV, held through one client:
-however many clients and names (aliases) use it.
+"Channel" here means one upstream PV, held through one Gateway Client:
+however many Channel Access clients and names (aliases) use it.
 
 ``pvtotal``
    Channels the gateway holds, connected or not.

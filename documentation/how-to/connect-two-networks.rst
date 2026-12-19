@@ -64,14 +64,14 @@ Create ``office.json``:
        ]
    }
 
-* The client searches for PVs only on the machine network's broadcast address.
+* The Gateway Client searches for PVs only on the machine network's broadcast address.
   Switching ``autoaddrlist`` off keeps it from searching the office network too.
-* The server listens only on the office interface,
+* The Gateway Server listens only on the office interface,
   so IOCs and clients on the machine network don't see it.
   Don't use the default ``0.0.0.0`` here:
   the gateway would then answer searches from the machine network too,
   offering the machine network's own PVs there a second time.
-* The server sends beacons only to the office network.
+* The GW Server sends beacons only to the office network.
 
 Write ``office.pvlist`` and ``gateway.acf`` as described in :doc:`restrict-access`.
 For a start, to let the office read everything:

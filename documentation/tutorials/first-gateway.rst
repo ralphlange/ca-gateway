@@ -14,8 +14,8 @@ At the end you will have this setup, all on your computer:
    cli [shape=box,label="caget / camonitor / caput\n(search 127.0.0.1:5070)"];
    subgraph clustergw {
        label="Gateway";
-       gws [label="Server \"gw\"\n127.0.0.1:5070"];
-       gwc [label="Client \"ioc\""];
+       gws [label="GW Server \"gw\"\n127.0.0.1:5070"];
+       gwc [label="GW Client \"ioc\""];
    }
    ioc [shape=box,label="softIoc\nport 5064"];
    cli -- gws;
@@ -93,7 +93,7 @@ Configure the gateway
 ---------------------
 
 The gateway reads its configuration from a JSON file.
-It names the gateway's *clients* (where to find IOCs) and *servers* (where to accept connections from Channel Access clients).
+It names the *Gateway Clients* (where to find IOCs) and *Gateway Servers* (where to accept connections from Channel Access clients).
 Create ``gw.json``:
 
 .. code-block:: json
@@ -118,9 +118,9 @@ Create ``gw.json``:
        ]
    }
 
-Client ``ioc`` searches for PVs only on ``127.0.0.1``, on the default port 5064, where your IOC is.
-Server ``gw`` accepts clients on ``127.0.0.1``, port 5070, and finds the PVs they ask for through client ``ioc``.
-The server's ``autoaddrlist`` switches off beacons to the broadcast addresses of your network:
+GW Client ``ioc`` searches for PVs only on ``127.0.0.1``, on the default port 5064, where your IOC is.
+GW Server ``gw`` accepts clients on ``127.0.0.1``, port 5070, and finds the PVs they ask for through GW Client ``ioc``.
+The GW Server's ``autoaddrlist`` switches off beacons to the broadcast addresses of your network:
 you don't want this tutorial gateway to announce itself on your real network.
 
 Start the gateway
@@ -143,7 +143,7 @@ In the third terminal:
    epics>
 
 The gateway is running.
-(``...`` stands for more messages, about the clients, servers and interfaces it set up.)
+(``...`` stands for more messages, about the GW Clients, GW Servers and interfaces it set up.)
 Leave this terminal open:
 when its shell ends (``exit`` or :kbd:`Ctrl-D`), the gateway ends.
 
@@ -212,15 +212,15 @@ Back in the gateway's shell, ask what it is doing:
    epics> gateRouteReport
    epics> casr 1
 
-``gateRouteReport`` lists the servers with their interfaces, clients and routes.
-Your server has no routes, so it allows every name.
+``gateRouteReport`` lists the GW Servers with their interfaces, GW Clients and routes.
+Your GW Server has no routes, so it allows every name.
 ``casr`` is the report of the Channel Access server inside the gateway, the same command an IOC has;
 it lists the connected clients.
 
 What you have learned
 ---------------------
 
-* The gateway is configured with a JSON file of clients and servers, loaded with ``gateLoadConfig``, and started with ``gateStart``.
+* The gateway is configured with a JSON file of GW Clients and GW Servers, loaded with ``gateLoadConfig``, and started with ``gateStart``.
 * Channel Access clients use the gateway like any IOC;
   only their address list changes.
 * Values, alarms, time stamps and properties (units, limits, precision) pass through.

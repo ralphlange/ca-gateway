@@ -16,15 +16,15 @@ Variables that are used
    With EPICS Base 7.0, ``EPICS_CA_AUTO_ARRAY_BYTES`` (default ``YES``) makes this unnecessary.
 
 ``EPICS_CAS_SERVER_PORT``, ``EPICS_CA_SERVER_PORT``
-   The default port for servers without ``serverport``:
+   The default port for Gateway Servers without ``serverport``:
    ``EPICS_CAS_SERVER_PORT`` if set, else ``EPICS_CA_SERVER_PORT``, else 5064.
-   ``EPICS_CA_SERVER_PORT`` is also the default port for clients without ``serverport``.
+   ``EPICS_CA_SERVER_PORT`` is also the default port for Gateway Clients without ``serverport``.
 
 ``EPICS_CAS_BEACON_PERIOD``, ``EPICS_CA_BEACON_PERIOD``
    The interval between the gateway's beacons, as for an IOC.
 
 ``EPICS_CA_CONN_TMO``, ``EPICS_CA_MAX_SEARCH_PERIOD``, ``EPICS_CA_REPEATER_PORT``
-   Used by the gateway's upstream clients, as by any Channel Access client.
+   Used by the gateway's upstream GW Clients, as by any Channel Access client.
 
 ``TZ``
    The time zone of the time stamps in the put logs.
@@ -34,11 +34,11 @@ Variables that are ignored or overwritten
 
 ``EPICS_CA_ADDR_LIST``, ``EPICS_CA_AUTO_ADDR_LIST``
    Ignored.
-   Each client has its own ``addrlist`` and ``autoaddrlist``,
+   Each GW Client has its own ``addrlist`` and ``autoaddrlist``,
    and doesn't inherit the process's, even if its own list is empty.
 
 ``EPICS_CAS_INTF_ADDR_LIST``, ``EPICS_CAS_BEACON_ADDR_LIST``, ``EPICS_CAS_AUTO_BEACON_ADDR_LIST``, ``EPICS_CAS_IGNORE_ADDR_LIST``
-   Overwritten by ``gateStart`` with the values of all servers' ``interface``, ``addrlist``, ``autoaddrlist`` and ``ignoreaddr``.
+   Overwritten by ``gateStart`` with the values of all GW Servers' ``interface``, ``addrlist``, ``autoaddrlist`` and ``ignoreaddr``.
 
 Ports
 -----
@@ -51,13 +51,13 @@ A gateway uses these ports:
 
    * - Port
      - Use
-   * - each server's ``serverport``, TCP and UDP
+   * - each GW Server's ``serverport``, TCP and UDP
      - Searches and connections from clients
-   * - each client's ``serverport``, UDP (outgoing)
+   * - each GW Client's ``serverport``, UDP (outgoing)
      - Searches for PVs on IOCs
    * - 5065 (``EPICS_CA_REPEATER_PORT``), UDP, local
-     - The CA repeater, for the upstream clients' beacons
+     - The CA repeater, for the upstream GW Clients' beacons
    * - 5065 (``EPICS_CA_REPEATER_PORT``), UDP (outgoing)
-     - The servers' beacons to the clients' networks
+     - The GW Servers' beacons to the clients' networks
    * - 7011 (default), TCP (outgoing)
      - Put logs to log servers

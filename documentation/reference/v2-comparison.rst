@@ -21,27 +21,27 @@ Everything else is configured in the configuration file or with shell commands.
    * - |v2| option
      - Equivalent
    * - ``-pvlist <file>``
-     - Server ``pvlist``, or ``gateLoadPVList``.
+     - Gateway Server ``pvlist``, or ``gateLoadPVList``.
        See :ref:`ref-pvlist-v2` for the differences in the file format.
    * - ``-access <file>``
-     - Server ``access``, or ``gateLoadAccess``.
+     - GW Server ``access``, or ``gateLoadAccess``.
    * - ``-putlog <file>``
      - ``gateLoadPutLogFile``.
    * - ``-caputlog <addr>``, ``-caputlogjson <addr>``
      - ``gateLoadPutLogText``, ``gateLoadPutLogJson``.
    * - ``-sip <addresses>``
-     - Server ``interface``.
+     - GW Server ``interface``.
    * - ``-sport <port>``
-     - Server ``serverport``.
+     - GW Server ``serverport``.
    * - ``-signore <addresses>``
-     - Server ``ignoreaddr``.
+     - GW Server ``ignoreaddr``.
    * - ``-cip <addresses>``
-     - Client ``addrlist``, with ``"autoaddrlist": false``.
+     - Gateway Client ``addrlist``, with ``"autoaddrlist": false``.
    * - ``-cport <port>``
-     - Client ``serverport``.
-       Unlike ``-cport``, it doesn't change the server's port.
+     - GW Client ``serverport``.
+       Unlike ``-cport``, it doesn't change the GW Server's port.
    * - ``-prefix <prefix>``
-     - Server ``statusprefix``.
+     - GW Server ``statusprefix``.
        Include the separator:
        ``-prefix gw`` becomes ``"statusprefix": "gw:"``.
    * - ``-ro``
@@ -96,10 +96,10 @@ Features
      - EPICS Base's IOC server (``rsrv``)
    * - Network interfaces
      - One set of interfaces and one port
-     - Several servers, each with its own interfaces, port, clients, routes and statistics
+     - Several GW Servers, each with its own interfaces, port, GW Clients, routes and statistics
    * - Upstream networks
      - One client address list
-     - Several clients, each with its own address list and port
+     - Several GW Clients, each with its own address list and port
    * - PV name patterns
      - GNU basic regular expressions, or PCRE (build option)
      - PCRE2

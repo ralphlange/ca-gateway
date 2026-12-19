@@ -3,8 +3,8 @@ Restrict access to PVs
 
 The gateway controls access at two levels:
 
-* **Routes** (the pvlist and ``pvs``) decide which PV names a server shows at all.
-  A hidden PV doesn't exist for the clients of that server.
+* **Routes** (the pvlist and ``pvs``) decide which PV names a Gateway Server shows at all.
+  A hidden PV doesn't exist for the Channel Access clients of that GW Server.
 * **Access security** (the ACF file) decides who may read and write the PVs that are shown.
 
 The IOCs' own access security still applies on top of this:
@@ -39,7 +39,7 @@ Hide PVs from some hosts only
 
 Host names are resolved when the routes are loaded,
 and the client's IP address is compared.
-To hide *all* PVs from some hosts, use the server's ``ignoreaddr`` instead.
+To hide *all* PVs from some hosts, use the GW Server's ``ignoreaddr`` instead.
 
 Make everything read-only
 -------------------------
@@ -86,7 +86,7 @@ and define the groups in the access security file:
        }
    }
 
-Name the file as the server's ``access`` in the configuration file,
+Name the file as the GW Server's ``access`` in the configuration file,
 or load it with ``gateLoadAccess``.
 The rules are the same as for an IOC;
 see the access security chapter of the EPICS Application Developer's Guide.
@@ -106,7 +106,7 @@ Things to know:
 * A route's access security level (``asl``, default ``0``) selects which rules apply:
   rules with level 1 apply to PVs of level 0 and 1,
   rules with level 0 only to PVs of level 0.
-* There is one access security file for the whole gateway, shared by all servers.
+* There is one access security file for the whole gateway, shared by all GW Servers.
 
 To check what a client gets, use ``gateAsTest`` on the gateway's console:
 it shows the route a PV takes for a client and the access the client gets there.

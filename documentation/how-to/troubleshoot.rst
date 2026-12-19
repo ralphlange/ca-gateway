@@ -22,35 +22,35 @@ set environment variables before starting it.
 ---------------------------------
 
 The file was not loaded at all.
-Each error names the file, and the server, client or pvlist line.
+Each error names the file, and the Gateway Server, Gateway Client or pvlist line.
 Fix them all and load the file again.
 
 ``servers can't be added after gateStart``:
-servers must be created before ``gateStart``.
+GW Servers must be created before ``gateStart``.
 Restart the gateway.
 
 ``already exists``:
-a client or server of that name was created before,
+a GW Client or GW Server of that name was created before,
 for example by loading the same file twice.
 
 A PV is not found through the gateway
 -------------------------------------
 
 ``gateAsTest <server> <name> <user> <host> ""`` on the gateway's console shows at once
-whether the server's routes allow the name, and where it goes upstream.
+whether the GW Server's routes allow the name, and where it goes upstream.
 Otherwise work through these from the client towards the IOC:
 
 #. **The client doesn't search the gateway.**
-   Check the client's ``EPICS_CA_ADDR_LIST`` and, if the server has its own port, the port in it.
-   ``caget`` of one of the server's statistics PVs tests the path to the gateway without involving any IOC.
-#. **The server's routes hide the name.**
+   Check the client's ``EPICS_CA_ADDR_LIST`` and, if the GW Server has its own port, the port in it.
+   ``caget`` of one of the GW Server's statistics PVs tests the path to the gateway without involving any IOC.
+#. **The GW Server's routes hide the name.**
    ``gateRouteReport <server>`` lists the routes in order.
    Remember that a matching ``DENY`` always wins,
    that patterns must match the whole name,
    and that a name matching no ``ALLOW`` is hidden.
 #. **The gateway can't find the PV upstream.**
-   Check the client's ``addrlist`` and ``serverport`` in the configuration,
-   or in the ``client '...' created`` line the gateway prints when it creates the client.
+   Check the GW Client's ``addrlist`` and ``serverport`` in the configuration,
+   or in the ``client '...' created`` line the gateway prints when it creates the GW Client.
    Try ``caget`` on the gateway host with the same address list:
 
    .. code-block:: console
@@ -100,5 +100,5 @@ The gateway can't use its port
 ``gateStart`` reports an error for an interface whose port is taken,
 and skips it.
 Another gateway or a soft IOC on the same host may use the address and port.
-A server without its own ``serverport`` instead moves its TCP port to a random one, as an IOC does.
+A GW Server without its own ``serverport`` instead moves its TCP port to a random one, as an IOC does.
 Clients still find it, because the reply to their search names the port.

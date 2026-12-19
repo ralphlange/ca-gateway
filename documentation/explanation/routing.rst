@@ -1,41 +1,41 @@
-Servers, clients and routes
-===========================
+Gateway Servers, Gateway Clients and routes
+===========================================
 
 The configuration describes three kinds of things.
 This page explains how they work together.
 
-Clients: where the PVs are
---------------------------
+Gateway Clients: where the PVs are
+----------------------------------
 
-A client is a Channel Access client with its own address list and port:
+A Gateway Client is a Channel Access client with its own address list and port:
 a way to reach a set of IOCs.
-A gateway connecting one office network to one machine network needs one client.
-A gateway that reaches several networks, or IOCs on unusual ports, needs one client for each.
+A gateway connecting one office network to one machine network needs one GW Client.
+A gateway that reaches several networks, or IOCs on unusual ports, needs one GW Client for each.
 
-Each client has its own address list,
+Each GW Client has its own address list,
 and doesn't use the ``EPICS_CA_ADDR_LIST`` of the gateway's environment.
-So a client finds only the IOCs it is meant to find,
+So a GW Client finds only the IOCs it is meant to find,
 however the gateway was started.
 
-Servers: where the clients are
-------------------------------
+Gateway Servers: where the Channel Access clients are
+-----------------------------------------------------
 
-A server is a set of network interfaces, with a port,
+A Gateway Server is a set of network interfaces, with a port,
 on which the gateway accepts Channel Access clients.
-Each server has
+Each GW Server has
 
-* a list of the clients through which it finds PVs, in order of preference,
+* a list of the GW Clients through which it finds PVs, in order of preference,
 * its own routes,
 * its own statistics PVs, if wanted.
 
-Several servers in one gateway let one process serve several networks with different rules,
+Several GW Servers in one gateway let one process serve several networks with different rules,
 while sharing the connections to the IOCs:
-a PV used through two servers is still connected to its IOC once.
+a PV used through two GW Servers is still connected to its IOC once.
 
 Routes: what passes
 -------------------
 
-A route maps a requested PV name to an upstream PV and a client,
+A route maps a requested PV name to an upstream PV and a GW Client,
 or denies it.
 Routes are evaluated for every search and every new client channel:
 
@@ -53,17 +53,17 @@ the natural order to write them in.
 The |v2| had a choice of evaluation orders, and searched its lists from the bottom up,
 which gives the same result for the default order.
 
-An allow route without a client uses all of the server's clients:
+An allow route without a GW Client uses all of the GW Server's GW Clients:
 the gateway searches through all of them,
 and takes the first that finds the PV
-(preferring, among those already connected, the first in the server's list).
-A route with a client uses only that one,
+(preferring, among those already connected, the first in the GW Server's list).
+A route with a GW Client uses only that one,
 for example to make sure a name is looked for on one network only.
 
-Why the server matters
-----------------------
+Why the Gateway Server matters
+------------------------------
 
-Each request belongs to the server whose interface and port it came in on.
+Each request belongs to the GW Server whose interface and port it came in on.
 For searches, that is the interface the search was received on;
 for client channels, the interface of the client's TCP connection.
 So the same gateway can show a PV to one network and hide it from another,

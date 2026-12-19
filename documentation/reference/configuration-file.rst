@@ -17,14 +17,14 @@ General rules
   Address lists given as one string may contain several addresses separated by spaces.
 * An unknown key causes a warning, not an error.
 * The whole file is checked first:
-  JSON syntax, key types, names, references between clients and servers, pvlist files, host names in ``DENY FROM`` routes, the servers' addresses and ports against each other and against servers already created, and the readability of the access security file.
+  JSON syntax, key types, names, references between Gateway Clients and Gateway Servers, pvlist files, host names in ``DENY FROM`` routes, the GW Servers' addresses and ports against each other and against GW Servers already created, and the readability of the access security file.
   If anything is wrong, every error is printed and **nothing** is applied.
 * The access security file is loaded before anything else.
   If it doesn't parse, nothing else is applied either.
-* ``gateLoadConfig`` may be run several times, for example to load clients and servers from separate files.
-  Clients and servers can't be redefined:
+* ``gateLoadConfig`` may be run several times, for example to load GW Clients and GW Servers from separate files.
+  GW Clients and GW Servers can't be redefined:
   a name that already exists is an error.
-  Servers can only be created before ``gateStart``.
+  GW Servers can only be created before ``gateStart``.
 
 Top level
 ---------
@@ -43,15 +43,15 @@ Top level
    Other values cause a warning, and the file is read as version 2.
 
 ``readOnly`` (boolean, default ``false``)
-   If ``true``, no PV of the gateway can be written, on any server, whatever the access security file says.
-   Clients are told they have no write access.
+   If ``true``, no PV of the gateway can be written, on any GW Server, whatever the access security file says.
+   Channel Access clients are told they have no write access.
    Once switched on, it stays on for the life of the process.
 
 ``clients`` (list of objects)
-   The upstream Channel Access clients, see `Clients`_.
+   The upstream GW Clients, see `Gateway Clients`_.
 
 ``servers`` (list of objects)
-   The downstream Channel Access servers, see `Servers`_.
+   The downstream GW Servers, see `Gateway Servers`_.
 
 ``statsdb``
    Accepted with a warning;
@@ -59,11 +59,11 @@ Top level
 
 .. _ref-config-clients:
 
-Clients
--------
+Gateway Clients
+---------------
 
-A client is a Channel Access client context that searches for and connects to IOCs.
-Each client has its own address list.
+A Gateway Client is a Channel Access client context that searches for and connects to IOCs.
+Each GW Client has its own address list.
 
 .. code-block:: json
 
@@ -75,21 +75,21 @@ Each client has its own address list.
    }
 
 ``name`` (string, required)
-   The client's name, used by servers and routes to refer to it.
+   The GW Client's name, used by GW Servers and routes to refer to it.
    Must be unique.
 
 ``addrlist`` (string or list of strings, default empty)
-   Where the client searches for PVs:
+   Where the GW Client searches for PVs:
    like ``EPICS_CA_ADDR_LIST``.
    Entries are IP addresses or host names, optionally with ``:port``.
    The process's own ``EPICS_CA_ADDR_LIST`` is *not* used, even when this list is empty.
 
 ``autoaddrlist`` (boolean, default ``true``)
-   Whether the client also searches on the broadcast addresses of all the host's interfaces:
+   Whether the GW Client also searches on the broadcast addresses of all the host's interfaces:
    like ``EPICS_CA_AUTO_ADDR_LIST``.
 
 ``serverport`` (integer, default: ``EPICS_CA_SERVER_PORT``, else 5064)
-   The port the client sends searches to, for addresses without their own port and for the automatic broadcast addresses.
+   The port the GW Client sends searches to, for addresses without their own port and for the automatic broadcast addresses.
 
 ``provider`` (string, optional)
    Must be ``"ca"`` if given.
@@ -100,10 +100,10 @@ Each client has its own address list.
 
 .. _ref-config-servers:
 
-Servers
--------
+Gateway Servers
+---------------
 
-A server is a set of network interfaces on which the gateway accepts Channel Access clients, with its own upstream clients, routes and statistics PVs.
+A Gateway Server is a set of network interfaces on which the gateway accepts Channel Access clients, with its own upstream GW Clients, routes and statistics PVs.
 
 .. code-block:: json
 
@@ -124,25 +124,25 @@ A server is a set of network interfaces on which the gateway accepts Channel Acc
    }
 
 ``name`` (string, required)
-   The server's name, used by the commands.
+   The GW Server's name, used by the commands.
    Must be unique.
 
 ``clients`` (list of strings)
-   The names of the clients through which the server finds PVs, in order of preference.
+   The names of the GW Clients through which the GW Server finds PVs, in order of preference.
    Each must be defined in the same file or before.
 
 ``interface`` (string or list of strings, default ``0.0.0.0``)
-   The local IP addresses on which the server accepts clients.
+   The local IP addresses on which the GW Server accepts clients.
    ``0.0.0.0`` means all interfaces;
-   a server on ``0.0.0.0`` must be the only server of the gateway.
+   a GW Server on ``0.0.0.0`` must be the only GW Server of the gateway.
 
 ``serverport`` (integer, default: ``EPICS_CAS_SERVER_PORT``, else ``EPICS_CA_SERVER_PORT``, else 5064)
-   The TCP and UDP port the server listens on.
-   Servers can share a port if their interface addresses differ, and an address if their ports differ;
-   an address and port belong to one server only.
-   A server whose port differs from the default port never moves to another port:
+   The TCP and UDP port the GW Server listens on.
+   GW Servers can share a port if their interface addresses differ, and an address if their ports differ;
+   an address and port belong to one GW Server only.
+   A GW Server whose port differs from the default port never moves to another port:
    if the port is taken, the interface is skipped with an error.
-   A server on the default port (also when given explicitly)
+   A GW Server on the default port (also when given explicitly)
    moves to a random TCP port if the default one is taken, as an IOC does.
 
 ``addrlist`` (string or list of strings, default empty)
@@ -150,29 +150,29 @@ A server is a set of network interfaces on which the gateway accepts Channel Acc
    like ``EPICS_CAS_BEACON_ADDR_LIST``.
 
 ``autoaddrlist`` (boolean, default ``true``)
-   Whether to send beacons to the broadcast addresses of the server's interfaces
+   Whether to send beacons to the broadcast addresses of the GW Server's interfaces
    (of all the host's interfaces for ``0.0.0.0``):
    like ``EPICS_CAS_AUTO_BEACON_ADDR_LIST``.
    As beacon settings are merged (see the note below),
-   ``true`` on one server sends beacons to the broadcast addresses of all servers' interfaces.
+   ``true`` on one GW Server sends beacons to the broadcast addresses of all GW Servers' interfaces.
 
 ``ignoreaddr`` (string or list of strings, default empty)
    Client addresses whose searches are ignored:
    like ``EPICS_CAS_IGNORE_ADDR_LIST``.
 
 ``statusprefix`` (string, optional)
-   Create the gateway's statistics PVs on this server, with this prefix (used as given:
+   Create the gateway's statistics PVs on this GW Server, with this prefix (used as given:
    include a trailing ``:`` if you want one).
    See :doc:`statistics-pvs`.
 
 ``access`` (string, optional)
    The access security file (ACF).
    There is one ACF for the whole gateway:
-   if several servers name one, it must be the same file.
+   if several GW Servers name one, it must be the same file.
    See :doc:`../how-to/restrict-access`.
 
 ``pvlist`` (string, optional)
-   A pvlist file with the server's routes, see :doc:`pvlist`.
+   A pvlist file with the GW Server's routes, see :doc:`pvlist`.
    An empty file counts as no pvlist.
 
 ``pvs`` (list of objects, optional)
@@ -185,11 +185,11 @@ A server is a set of network interfaces on which the gateway accepts Channel Acc
 
 .. note::
 
-   Beacons and the ignore list are not really per server.
-   The gateway runs a single Channel Access server for all its servers:
-   the beacon destinations and ignored addresses of all servers are merged
-   (``autoaddrlist`` counts as ``true`` if it is for any server),
-   and beacons for each server port go to every destination.
+   Beacons and the ignore list are not really per GW Server.
+   The gateway runs a single Channel Access server for all its GW Servers:
+   the beacon destinations and ignored addresses of all GW Servers are merged
+   (``autoaddrlist`` counts as ``true`` if it is for any GW Server),
+   and beacons for each GW Server's port go to every destination.
 
 .. _ref-config-routes:
 
@@ -221,8 +221,8 @@ For ``"allow"`` routes:
    Without ``target``, the upstream PV has the name the client asked for.
 
 ``client`` (string, optional)
-   The only client through which to find the PV.
-   Without it, all of the server's clients are tried (see :doc:`../explanation/routing`).
+   The only GW Client through which to find the PV.
+   Without it, all of the GW Server's GW Clients are tried (see :doc:`../explanation/routing`).
 
 ``as_group`` (string, default ``"DEFAULT"``)
    The access security group of the PV.

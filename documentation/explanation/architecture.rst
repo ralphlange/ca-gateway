@@ -34,8 +34,8 @@ The layers
    clients [shape=plaintext,label="Channel Access clients"];
    rsrv [label="rsrv (copy of EPICS Base's server)\nprotocol, connections, access security"];
    shim [label="database shim\nwhat rsrv calls \"the database\""];
-   logic [label="gateway logic\nservers, routes, channels, cache, queues"];
-   libca [label="Channel Access client library (libca)\none context per client"];
+   logic [label="gateway logic\nGW Servers, routes, channels, cache, queues"];
+   libca [label="Channel Access client library (libca)\none context per GW Client"];
    iocs [shape=plaintext,label="IOCs"];
    clients -- rsrv -- shim -- logic -- libca -- iocs;
 
@@ -45,7 +45,7 @@ rsrv
    It is changed in a few places, each marked ``GATEWAY PATCH`` in the source:
 
    * each network interface can have its own port,
-     which allows several gateway servers on one host;
+     which allows several Gateway Servers on one host;
    * it can disconnect a client's channel when the PV disconnects at the IOC
      (an IOC's server never needs to);
    * it can restart its fast beacon sequence (a beacon anomaly)
@@ -59,25 +59,25 @@ Database shim
    and passes each call to the gateway logic.
 
 Gateway logic
-   Knows the configured servers, clients and routes,
+   Knows the configured GW Servers, Gateway Clients and routes,
    holds a channel for each upstream PV,
    caches its value and properties,
    and delivers updates to clients.
 
 Client library
-   Each configured client is a separate Channel Access client context,
+   Each configured GW Client is a separate Channel Access client context,
    with its own address list and port.
 
-One server, several servers
----------------------------
+One server, several Gateway Servers
+-----------------------------------
 
 Inside the process there is only one ``rsrv``.
-The configured servers are views of it:
-``rsrv`` listens on all servers' interfaces,
+The configured GW Servers are views of it:
+``rsrv`` listens on all GW Servers' interfaces,
 and for each request the gateway looks up through which interface and port it came in,
-and so which server's routes and clients apply.
-That is why some settings, such as beacon destinations and the ignore list, are shared by all servers,
-and why a server on ``0.0.0.0`` must be the only one.
+and so which GW Server's routes and GW Clients apply.
+That is why some settings, such as beacon destinations and the ignore list, are shared by all GW Servers,
+and why a GW Server on ``0.0.0.0`` must be the only one.
 
 The cache
 ---------

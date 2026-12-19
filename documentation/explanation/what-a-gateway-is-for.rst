@@ -54,11 +54,11 @@ each server sends the same updates ``M`` times.
    gws -- cli2;
 
 A gateway reduces the number of connections to ``M+N``:
-``M`` clients connect to the gateway's server on one side,
-and the gateway's client connects to ``N`` servers on the other.
+``M`` clients connect to the Gateway Server on one side,
+and the Gateway Client connects to ``N`` servers on the other.
 Each server sends an update once, to the gateway,
 which repeats it to each client.
-A gateway process can have several servers and clients,
+A gateway process can have several GW Servers and GW Clients,
 for example to connect several networks
 (see :doc:`../how-to/serve-several-networks`).
 

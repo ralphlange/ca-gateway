@@ -37,8 +37,8 @@ Each option becomes a key of the configuration file:
        ]
    }
 
-* ``-cip`` becomes the client's ``addrlist``, with ``autoaddrlist`` off (as ``-cip`` did).
-* ``-sip`` becomes the server's ``interface``, ``-sport`` its ``serverport``.
+* ``-cip`` becomes the Gateway Client's ``addrlist``, with ``autoaddrlist`` off (as ``-cip`` did).
+* ``-sip`` becomes the Gateway Server's ``interface``, ``-sport`` its ``serverport``.
 * ``-prefix`` becomes ``statusprefix``, *with* the ``:`` the |v2| added.
 * ``-ro`` becomes ``readOnly``.
 

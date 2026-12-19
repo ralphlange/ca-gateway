@@ -83,7 +83,7 @@ only members of ``operators`` may write the PVs of group ``OPERATOR``.
 Use both files
 --------------
 
-Add the two files to the server in ``gw.json``:
+Add the two files to the Gateway Server in ``gw.json``:
 
 .. code-block:: json
    :emphasize-lines: 13,14
@@ -106,7 +106,7 @@ Add the two files to the server in ``gw.json``:
        ]
    }
 
-A server can't be changed once it has started, so restart the gateway:
+A GW Server can't be changed once it has started, so restart the gateway:
 ``exit`` its shell, start it again and load the new configuration:
 
 .. code-block:: console
@@ -156,7 +156,7 @@ A ``caput tut:counter 0``, on the other hand, fails:
 Change the routes while the gateway runs
 ----------------------------------------
 
-The routes of a server can be changed at any time.
+The routes of a GW Server can be changed at any time.
 Hide the counter under its original name from the gateway's shell:
 
 .. code-block:: console

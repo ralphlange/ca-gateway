@@ -10,8 +10,8 @@ Terms
 -----
 
 *Channel*
-   The gateway's connection to one upstream PV, through one of its clients.
-   All servers and all names (aliases) that lead to the same PV through the same client share one channel.
+   The gateway's connection to one upstream PV, through one of its Gateway Clients.
+   All Gateway Servers and all names (aliases) that lead to the same PV through the same GW Client share one channel.
 
 *Client channel*
    A Channel Access client's connection to a PV of the gateway.
@@ -25,13 +25,13 @@ Searching
 ---------
 
 A client looking for a PV sends a search for its name.
-When the search reaches a server of the gateway:
+When the search reaches a GW Server of the gateway:
 
-#. The server's routes decide whether the name is served at all, and what its upstream name is.
+#. The GW Server's routes decide whether the name is served at all, and what its upstream name is.
    A denied name gets no answer.
-#. If one of the route's candidate clients already has a connected channel for the upstream name,
+#. If one of the route's candidate GW Clients already has a connected channel for the upstream name,
    the gateway answers the search at once.
-#. Otherwise the gateway creates a channel on each candidate client,
+#. Otherwise the gateway creates a channel on each candidate GW Client,
    which starts searching upstream,
    and doesn't answer yet.
 
@@ -64,7 +64,7 @@ Connecting
 
 When the client opens its channel to the gateway, the gateway claims the channel:
 
-#. It takes the first candidate client whose channel is connected,
+#. It takes the first candidate GW Client whose channel is connected,
    or waits up to 10 seconds for one to connect.
    Once one has won, the other candidates' unconnected channels are dropped.
 #. It subscribes to the PV at the IOC,

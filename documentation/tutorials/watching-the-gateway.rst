@@ -10,7 +10,7 @@ In this lesson you switch on the gateway's statistics PVs and watch them change 
 Switch on the statistics
 ------------------------
 
-Add a ``statusprefix`` to the server in ``gw.json``:
+Add a ``statusprefix`` to the Gateway Server in ``gw.json``:
 
 .. code-block:: json
    :emphasize-lines: 10
@@ -32,7 +32,7 @@ Add a ``statusprefix`` to the server in ``gw.json``:
 Restart the gateway as before.
 It now serves PVs whose names start with ``gw:``.
 They don't need a line in the pvlist:
-the statistics PVs are the gateway's own and are always visible on the server they belong to.
+the statistics PVs are the gateway's own and are always visible on the GW Server they belong to.
 
 The counts
 ----------

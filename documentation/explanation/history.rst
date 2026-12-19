@@ -31,5 +31,5 @@ which is maintained as part of EPICS Base.
 See :doc:`architecture`.
 
 Its configuration follows the pvAccess gateway of p4p,
-so that sites running both protocols can use one way of describing networks, servers and routes.
+so that sites running both protocols can use one way of describing networks, Gateway Servers and routes.
 It reads the |v2|'s pvlist files, in the interpretation of the p4p gateway.

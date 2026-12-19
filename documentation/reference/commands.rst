@@ -22,7 +22,7 @@ See :doc:`../how-to/run-as-a-service` for running it under procServ,
 which keeps its console open and restarts it when it ends.
 
 Arguments containing spaces must be quoted.
-Lists of interfaces, clients and hosts are separated by spaces or commas, in one quoted argument;
+Lists of interfaces, Gateway Clients and hosts are separated by spaces or commas, in one quoted argument;
 address lists (``<addrlist>``, the put logs' ``<addresses>``) by spaces only.
 An empty argument is written ``""``.
 
@@ -31,12 +31,12 @@ Setting up
 
 ``gateLoadConfig <file>``
    Load a JSON configuration file:
-   clients, servers, routes, the access security file and statistics PVs.
+   GW Clients, Gateway Servers, routes, the access security file and statistics PVs.
    See :doc:`configuration-file`.
    Nothing is applied if the file has any error.
 
 ``gateCreateClient <name> <addrlist> <autoaddrlist> <serverport>``
-   Create an upstream client, as in the configuration file's ``clients``.
+   Create an upstream GW Client, as in the configuration file's ``clients``.
    ``<autoaddrlist>`` is ``0`` or ``1``;
    ``<serverport>`` ``0`` means the default port.
 
@@ -45,7 +45,7 @@ Setting up
       gateCreateClient machine "10.0.1.255 10.0.2.17" 0 0
 
 ``gateCreateServer <name> <interfaces> <clients> <addrlist> <autoaddrlist> <serverport>``
-   Create a server, as in the configuration file's ``servers``
+   Create a GW Server, as in the configuration file's ``servers``
    (except ``ignoreaddr``, which only the configuration file can set).
    ``<interfaces>`` and ``<clients>`` are lists;
    ``<addrlist>`` and ``<autoaddrlist>`` are the beacon destinations;
@@ -63,12 +63,12 @@ Setting up
    The rules apply to existing channels too, also when the first file is loaded while the gateway runs.
 
 ``gateInitStats <server> <prefix> [<as_group>]``
-   Create the statistics PVs on a server, named ``<prefix>`` followed by the statistic's name.
+   Create the statistics PVs on a GW Server, named ``<prefix>`` followed by the statistic's name.
    ``<as_group>`` is their access security group, default ``DEFAULT``.
    See :doc:`statistics-pvs`.
 
 ``gateStart``
-   Start serving on all servers' interfaces.
+   Start serving on all GW Servers' interfaces.
    Prints ``gateStart: CA server running`` when done.
    Can be run only once.
 
@@ -81,7 +81,7 @@ They take effect for new searches and channels at once.
 
 ``gateAddPV <server> <pattern> <client> <as_group> <asl> <target>``
    Add an ``ALLOW`` route, or an ``ALIAS`` route if ``<target>`` is not empty.
-   ``<client>`` ``""`` means any of the server's clients;
+   ``<client>`` ``""`` means any of the GW Server's GW Clients;
    ``<as_group>`` ``""`` means ``DEFAULT``.
    ``<target>`` uses PCRE2 substitution syntax (``$1``, ``${1}``).
 
@@ -100,8 +100,8 @@ They take effect for new searches and channels at once.
    Nothing is added if the file has any error.
 
 ``gateClearRoutes <server>``
-   Remove all routes of a server.
-   The server then denies every name.
+   Remove all routes of a GW Server.
+   The GW Server then denies every name.
 
 Tuning
 ------
@@ -180,13 +180,13 @@ Reports
 -------
 
 ``gateRouteReport [<server>]``
-   List all servers, or one, with their interfaces, ports, clients and routes.
+   List all GW Servers, or one, with their interfaces, ports, GW Clients and routes.
 
 ``gateAsTest <server> <pv> <user> <peer> <roles>``
    Show what a client would get for ``<pv>`` on ``<server>``,
    like the ``asTest`` PV of the p4p gateway:
    the route the name takes (or that it is denied),
-   with its upstream name, clients, access security group and level,
+   with its upstream name, GW Clients, access security group and level,
    and the access the client gets: ``READ WRITE``, ``READ`` or ``NONE``.
    Useful when a PV isn't found or a write is refused (see :doc:`../how-to/troubleshoot`).
    ``<user>`` is the client's user name,

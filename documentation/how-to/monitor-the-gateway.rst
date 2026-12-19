@@ -4,7 +4,7 @@ Monitor the gateway
 Switch on the statistics PVs
 ----------------------------
 
-Give each server a ``statusprefix`` in the configuration file:
+Give each Gateway Server a ``statusprefix`` in the configuration file:
 
 .. code-block:: json
 
@@ -17,8 +17,8 @@ or use the command:
    gateInitStats office gw:office: READONLY
 
 The PVs are listed in :doc:`../reference/statistics-pvs`.
-They are visible on that server only, whatever its routes say.
-To make them visible on the IOC side too, give the server on that side its own prefix.
+They are visible on that GW Server only, whatever its routes say.
+To make them visible on the IOC side too, give the GW Server on that side its own prefix.
 
 What to watch
 -------------
@@ -51,7 +51,7 @@ Reports in the shell
 If the gateway runs with an interactive shell:
 
 ``gateRouteReport``
-   The servers, their clients and routes.
+   The GW Servers, their Gateway Clients and routes.
 
 ``gateQueueReport 1``
    The queue of each client.

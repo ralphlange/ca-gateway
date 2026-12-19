@@ -7,7 +7,7 @@ each answering a different question.
 Does the PV exist? (routes)
 ---------------------------
 
-The server's routes decide whether a name is visible at all.
+The Gateway Server's routes decide whether a name is visible at all.
 For a denied name, the gateway behaves as if it didn't exist:
 it doesn't answer searches for it,
 and refuses to create a channel for it.

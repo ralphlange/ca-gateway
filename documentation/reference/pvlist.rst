@@ -3,9 +3,9 @@
 pvlist file
 ===========
 
-A pvlist file lists the routes of a server:
-which PV names the server serves, under which upstream names, through which access security group, and which names it hides.
-It is given as a server's ``pvlist`` in the :doc:`configuration file <configuration-file>` or loaded with the ``gateLoadPVList`` command.
+A pvlist file lists the routes of a Gateway Server:
+which PV names the GW Server serves, under which upstream names, through which access security group, and which names it hides.
+It is given as a GW Server's ``pvlist`` in the :doc:`configuration file <configuration-file>` or loaded with the ``gateLoadPVList`` command.
 
 The format is that of the |v2|'s ``GATEWAY.pvlist``, as interpreted by the pvAccess gateway of p4p.
 The differences to the |v2| are listed in :ref:`ref-pvlist-v2`.
@@ -79,11 +79,11 @@ Commands
 Evaluation
 ----------
 
-For each search and each connection request, the routes of the server the request came in through are evaluated against the requested name:
+For each search and each connection request, the routes of the GW Server the request came in through are evaluated against the requested name:
 
 #. If any ``DENY`` route matches the name, without hosts or with the requesting client's address among its hosts, the name is **denied**.
 #. Otherwise, the **last** matching ``ALLOW`` or ``ALIAS`` route decides:
-   its target, client, access security group and level are used.
+   its target, Gateway Client, access security group and level are used.
 #. If no route matches, the name is **denied**.
 
 Routes are taken in the order they were added:
@@ -93,7 +93,7 @@ Put general rules first and special rules after them.
 A denied name is treated as if it didn't exist:
 the gateway doesn't answer searches for it and refuses to create a channel for it.
 
-A server whose routes were never configured allows every name (as if it had the single route ``.* ALLOW``).
+A GW Server whose routes were never configured allows every name (as if it had the single route ``.* ALLOW``).
 Once routes have been configured, even an empty list denies everything.
 An empty pvlist file counts as no pvlist.
 

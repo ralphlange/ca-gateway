@@ -7,7 +7,7 @@ that console over telnet (or a UNIX socket) and restarts the gateway whenever it
 | File              | Contents                                                     |
 |-------------------|--------------------------------------------------------------|
 | `st.cmd`          | Startup script (executable: `#!../../bin/linux-x86_64/gateway`) |
-| `gateway.json`    | Configuration: upstream clients, downstream servers          |
+| `gateway.json`    | Configuration: upstream Gateway Clients, downstream Gateway Servers |
 | `gateway.pvlist`  | Routes (pvlist file, p4p dialect)                            |
 | `gateway.acf`     | Access security                                              |
 | `gateway.service` | systemd unit running the gateway under procServ              |
@@ -36,7 +36,7 @@ and its output is logged, time-stamped, to `/var/log/gateway/console.log`. (proc
 
 ## Behavior
 
-- **Restart = reconfigure.** The configuration is read at startup, and the servers can't be
+- **Restart = reconfigure.** The configuration is read at startup, and the GW Servers can't be
   changed while running. To apply a changed `gateway.json`, restart the gateway: `exit` on the
   console, or procServ's kill command `^X`. procServ starts it again after its holdoff time
   (`--holdoff`, default 15 s). Routes (`gateAddPV`, `gateAddDeny`, `gateLoadPVList`,
@@ -51,4 +51,4 @@ and its output is logged, time-stamped, to `/var/log/gateway/console.log`. (proc
   gateway's beacons make them search again at once.
 
 The console commands are listed by `help`; `help gate*` shows the gateway's own ones,
-`gateRouteReport` shows the servers, clients and routes, `casr 1` the connected clients.
+`gateRouteReport` shows the GW Servers, GW Clients and routes, `casr 1` the connected clients.

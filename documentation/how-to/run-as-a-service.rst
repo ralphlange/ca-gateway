@@ -110,7 +110,7 @@ Restart the gateway
 -------------------
 
 The gateway reads its configuration when it starts,
-and a server can't be changed while it runs.
+and a Gateway Server can't be changed while it runs.
 To apply a changed configuration file, restart the gateway:
 ``exit`` on its console, or procServ's kill command ``^X``.
 procServ starts it again after the holdoff time.
@@ -126,8 +126,8 @@ Run several gateways on one host
 --------------------------------
 
 Give each its own procServ, service, console endpoint, configuration and startup script.
-Gateways on one host must not use the same address and port for their servers.
-Often one gateway with several servers is simpler:
+Gateways on one host must not use the same address and port for their GW Servers.
+Often one gateway with several GW Servers is simpler:
 see :doc:`serve-several-networks`.
 
 Without procServ
