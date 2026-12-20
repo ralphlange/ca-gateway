@@ -77,6 +77,17 @@ jobs:
             set: "base-7.0"
             name: "B-7.0 Ub-26 gcc-15 ASan"
 
+          # Gateway built for gcov coverage (dependencies uninstrumented): a summary of the
+          # coverage of src/ by the tests in the job summary, the full report as an artifact.
+          # GATE_COVERAGE: the gateway writes the counters itself before std::_Exit().
+          - os: ubuntu-26.04
+            cmp: gcc
+            configuration: default
+            extra: "CMD_CPPFLAGS=-DGATE_COVERAGE 'CMD_CFLAGS=--coverage -O0' 'CMD_CXXFLAGS=--coverage -O0' CMD_LDFLAGS=--coverage"
+            coverage: true
+            set: "base-7.0"
+            name: "B-7.0 Ub-26 gcc-15 coverage"
+
           - os: ubuntu-26.04
             cmp: clang
             configuration: default
@@ -176,6 +187,22 @@ jobs:
           testTop/pyTestsApp/O.*/*.xml
           test-summary.md
       if: always()
+    - name: Coverage report
+      run: |
+        pip install --break-system-packages gcovr
+        mkdir -p coverage
+        gcovr --root . --filter 'src/' --txt-summary \
+          --markdown coverage/coverage.md \
+          --html-details coverage/index.html \
+          --cobertura coverage/coverage.xml
+        cat coverage/coverage.md >> "$GITHUB_STEP_SUMMARY"
+      if: always() && matrix.coverage
+    - name: Upload coverage report
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ matrix.name }} - coverage report
+        path: coverage/
+      if: always() && matrix.coverage
 
   # Documentation (Sphinx, documentation/): HTML site, kept as a tar artifact, and deployed to
   # GitHub Pages on pushes to the default branch or to reimplement-using-rsrv.

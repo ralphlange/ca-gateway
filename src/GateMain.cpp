@@ -208,6 +208,15 @@ void gateIocRegister(void) {
 // blocked reading stdin -- with Base's own command line library (a Base built without
 // readline, or IOCSH_HISTEDIT_DISABLE) in getc(), which holds stdin's lock until a line or EOF
 // arrives. Under procServ or gateway-v2 stdin stays open, so the exit hung until the watchdog.
+#ifdef GATE_COVERAGE
+// A --coverage build (the CI coverage job): gcov writes its counters from an exit handler,
+// which std::_Exit() skips, so they are written here.
+extern "C" void __gcov_dump(void);
+#define GATE_COVERAGE_DUMP() __gcov_dump()
+#else
+#define GATE_COVERAGE_DUMP() ((void)0)
+#endif
+
 static void gate_exit(int status) {
     gate_shutdown();
     epicsExitCallAtExits();
@@ -215,6 +224,7 @@ static void gate_exit(int status) {
     std::cerr.flush();
     fflush(stdout);
     fflush(stderr);
+    GATE_COVERAGE_DUMP();
     std::_Exit(status);
 }
 
@@ -229,6 +239,7 @@ static sigset_t g_exitSignals;
 static void exit_watchdog(void*) {
     epicsThreadSleep(5.0);
     fprintf(stderr, "gateway: orderly exit timed out\n");
+    GATE_COVERAGE_DUMP();
     std::_Exit(1);
 }
 
