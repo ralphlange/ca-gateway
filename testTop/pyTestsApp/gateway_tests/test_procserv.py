@@ -80,7 +80,7 @@ def wait_for_gateway(timeout: float = 15.0) -> bool:
 
 
 @contextlib.contextmanager
-def gateway_with_script(script: str) -> Generator[subprocess.Popen, None, None]:
+def gateway_with_script(script: str, env: Optional[dict] = None) -> Generator[subprocess.Popen, None, None]:
     """``gateway <script>``, with stdin kept open (EOF would end it)."""
     proc = subprocess.Popen(
         [config.gateway_executable, script],
@@ -88,6 +88,7 @@ def gateway_with_script(script: str) -> Generator[subprocess.Popen, None, None]:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         cwd=os.path.dirname(script),
+        env=env,
     )
     try:
         yield proc
@@ -113,7 +114,12 @@ def test_startup_script_argument():
 
 
 def test_sigterm_exits_cleanly(caputlog_supported: bool):
-    """SIGTERM ends the gateway like ``exit`` (status 0), with put-logging working until then."""
+    """
+    SIGTERM ends the gateway like ``exit`` (status 0), with put-logging working until then --
+    also with stdin still open, as under procServ, while the shell waits for input with Base's
+    own command line library (IOCSH_HISTEDIT_DISABLE: as in a Base built without readline),
+    which holds stdin's lock while it waits: the orderly exit used to hang there.
+    """
     if not caputlog_supported:
         pytest.skip("gateway built without caPutLog support")
     with (
@@ -123,14 +129,16 @@ def test_sigterm_exits_cleanly(caputlog_supported: bool):
     ):
         putlog = os.path.join(tmp, "putlog")
         script = startup_script(tmp, f"gateLoadPutLogFile {putlog}")
-        with gateway_with_script(script) as proc:
+        env = dict(os.environ, IOCSH_HISTEDIT_DISABLE="1")
+        with gateway_with_script(script, env) as proc:
             assert wait_for_gateway()
             chid = epics.ca.create_channel("ioc:passive0")
             assert epics.ca.connect_channel(chid, timeout=10.0)
             epics.ca.put(chid, 1234, wait=True, timeout=10.0)
             epics.ca.clear_channel(chid)
             proc.send_signal(signal.SIGTERM)
-            out, _ = proc.communicate(timeout=10.0)
+            proc.wait(timeout=10.0)  # stdin stays open: communicate() would close it
+            out = proc.stdout.read()
             assert proc.returncode == 0, out.decode(errors="replace")
             assert b"signal 15, exiting" in out
         with open(putlog) as fp:

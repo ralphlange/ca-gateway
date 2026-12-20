@@ -194,13 +194,19 @@ void gateIocRegister(void) {
 // destructors would race them -- e.g. a downstream client disconnecting during exit tore down
 // its event queue (gate_queue_destroy) while g_queues was already destroyed. Stop our own
 // background threads (gate_shutdown; the upstream CA contexts stay up for rsrv), run Base's
-// epicsAtExit handlers (errlog and logClient flush there), flush stdio (which covers the
-// put-log file) and leave without running static destructors.
+// epicsAtExit handlers (errlog and logClient flush there), flush stdout and stderr (the put-log
+// file is flushed after every record) and leave without running static destructors.
+// Not fflush(NULL): it locks every stream, stdin too, and on a signal the main thread may be
+// blocked reading stdin -- with Base's own command line library (a Base built without
+// readline, or IOCSH_HISTEDIT_DISABLE) in getc(), which holds stdin's lock until a line or EOF
+// arrives. Under procServ or gateway-v2 stdin stays open, so the exit hung until the watchdog.
 static void gate_exit(int status) {
     gate_shutdown();
     epicsExitCallAtExits();
     std::cout.flush();
-    fflush(NULL);
+    std::cerr.flush();
+    fflush(stdout);
+    fflush(stderr);
     std::_Exit(status);
 }
 
