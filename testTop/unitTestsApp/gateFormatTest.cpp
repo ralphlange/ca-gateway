@@ -19,9 +19,10 @@
 #include <epicsUnitTest.h>
 #include <testMain.h>
 
-// As in the gateway (gateShim.c): no record support behind a value, so Base's converters
-// that ask for one (getFloatString() & co., for the precision) get none.
-extern "C" rset* dbGetRset(const struct dbAddr*) { return NULL; }
+// Never through Base's converters that ask for record support (getFloatString() &
+// co. for the precision, getEnumString()): there are no records here, and the gateway's own
+// override of dbGetRset() (gateShim.c) can't be linked into this test (in a static build it
+// clashes with Base's). GateFormat.cpp takes those conversions over when it has properties.
 
 namespace {
 
@@ -280,9 +281,6 @@ void testStrings() {
     meta.precision = 0;
     testOk(asString(G_S_DBF_FLOAT, &f, meta) == "3" || asString(G_S_DBF_FLOAT, &f, meta) == "2",
            "a float with PREC 0: '%s'", asString(G_S_DBF_FLOAT, &f, meta).c_str());
-    std::string s = asString(G_S_DBF_DOUBLE, &d, none);
-    testOk(!s.empty() && atof(s.c_str()) > 3.14 && atof(s.c_str()) < 3.15,
-           "a double without cached precision: Base's converter ('%s')", s.c_str());
     epicsUInt8 c = 250;
     testOk(asString(G_S_DBF_CHAR, &c, meta) == "250", "an unsigned char 250 stays positive");
 }
@@ -363,7 +361,7 @@ void testExtract() {
 
 MAIN(gateFormatTest)
 {
-    testPlan(7 * 35 + 3 + 6 + 7 + 14);
+    testPlan(7 * 35 + 3 + 6 + 6 + 14);
 
     testAllTypes();
     testCounts();

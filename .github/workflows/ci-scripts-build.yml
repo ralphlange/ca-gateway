@@ -177,7 +177,7 @@ jobs:
     - name: Run main module tests with getcache
       run: |
         cd testTop/pyTestsApp/O.linux-x86_64
-        GATEWAY_GETCACHE=YES make -f ../Makefile TOP=../.. runtests \
+        GATEWAY_GETCACHE=YES make -f ../Makefile TOP=../.. T_A=linux-x86_64 runtests \
           PYTEST_OPTIONS="-v --junit-xml=result-getcache.xml"
       if: matrix.coverage
     - name: Collect and show test results
