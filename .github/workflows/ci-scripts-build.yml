@@ -5,8 +5,17 @@
 
 name: CAGateway
 
-# Trigger on pushes and PRs to any branch
+# Trigger on pushes and PRs to any branch, and on pushed tags; the coverage job only for a
+# tag (a release: all jobs and coverage) or on demand (only coverage):
+#   gh workflow run ci-scripts-build.yml --ref <branch>   (or "Run workflow" in the Actions tab,
+#   once the default branch's copy of this file has workflow_dispatch)
 on:
+  workflow_dispatch:
+    inputs:
+      coverage:
+        description: "Run only the test coverage job (else the normal jobs)"
+        type: boolean
+        default: true
   push:
     paths-ignore:
       - 'docs/*'
@@ -27,6 +36,7 @@ jobs:
   build-base:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    if: github.event_name != 'workflow_dispatch' || !inputs.coverage
     # Set environment variables from matrix parameters
     env:
       CMP: ${{ matrix.cmp }}
@@ -76,19 +86,6 @@ jobs:
             asan_options: "detect_leaks=0"
             set: "base-7.0"
             name: "B-7.0 Ub-26 gcc-15 ASan"
-
-          # Gateway built for gcov coverage (dependencies uninstrumented): a summary of the
-          # coverage of src/ by the tests in the job summary, the full report as an artifact.
-          # GATE_COVERAGE: the gateway writes the counters itself before std::_Exit().
-          # -fprofile-update=atomic: the gateway runs the same code in many threads at once,
-          # which corrupts gcov's default (non-atomic) counters (gcovr: "negative hits").
-          - os: ubuntu-26.04
-            cmp: gcc
-            configuration: default
-            extra: "CMD_CPPFLAGS=-DGATE_COVERAGE 'CMD_CFLAGS=--coverage -fprofile-update=atomic -O0' 'CMD_CXXFLAGS=--coverage -fprofile-update=atomic -O0' CMD_LDFLAGS=--coverage"
-            coverage: true
-            set: "base-7.0"
-            name: "B-7.0 Ub-26 gcc-15 coverage"
 
           - os: ubuntu-26.04
             cmp: clang
@@ -172,14 +169,6 @@ jobs:
       run: python .ci/cue.py build
     - name: Run main module tests
       run: python .ci/cue.py test
-    # The coverage job runs the suite once more with gets answered from the cache
-    # ("getcache"): that mode's conversions are only used then.
-    - name: Run main module tests with getcache
-      run: |
-        cd testTop/pyTestsApp/O.linux-x86_64
-        GATEWAY_GETCACHE=YES make -f ../Makefile TOP=../.. T_A=linux-x86_64 runtests \
-          PYTEST_OPTIONS="-v --junit-xml=result-getcache.xml"
-      if: matrix.coverage
     - name: Collect and show test results
       run: python .ci/cue.py test-results
     - name: Generate test summary
@@ -197,9 +186,62 @@ jobs:
           testTop/pyTestsApp/O.*/*.xml
           test-summary.md
       if: always()
+
+  # Documentation (Sphinx, documentation/): HTML site, kept as a tar artifact, and deployed to
+  # GitHub Pages on pushes to the default branch or to reimplement-using-rsrv.
+  # (Needs Settings -> Pages -> Source "GitHub Actions", and the github-pages environment
+  # allowing that branch.)
+  # Test coverage, for releases (a pushed tag; paths-ignore doesn't apply to tags) and on
+  # demand (workflow_dispatch): the gateway built for gcov
+  # (dependencies uninstrumented), the suite run twice -- gets forwarded (the default) and
+  # answered from the cache (GATEWAY_GETCACHE, whose conversions are only used then) -- and
+  # the coverage of src/ by both: a summary in the job summary, the full report as an artifact.
+  # GATE_COVERAGE: the gateway writes the counters itself before std::_Exit().
+  # -fprofile-update=atomic: the gateway runs the same code in many threads at once, which
+  # corrupts gcov's default (non-atomic) counters (gcovr: "negative hits").
+  coverage:
+    name: B-7.0 Ub-26 gcc-15 coverage
+    runs-on: ubuntu-26.04
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.coverage) ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
+    env:
+      CMP: gcc
+      BCFG: default
+      EXTRA: "CMD_CPPFLAGS=-DGATE_COVERAGE 'CMD_CFLAGS=--coverage -fprofile-update=atomic -O0' 'CMD_CXXFLAGS=--coverage -fprofile-update=atomic -O0' CMD_LDFLAGS=--coverage"
+      SET: base-7.0
+      JUNIT_PREFIX: coverage_
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+    - name: "apt-get install"
+      run: |
+        sudo apt-get update
+        sudo apt-get -y install gdb libpcre2-dev procserv
+    - name: Install Python test dependencies with pip
+      run: pip install --break-system-packages pytest pytest-tap pyepics caproto gcovr
+    - name: Prepare and compile dependencies
+      run: python .ci/cue.py prepare
+    - name: Build main module
+      run: python .ci/cue.py build
+    - name: Run main module tests
+      run: python .ci/cue.py test
+    - name: Run main module tests with getcache
+      run: |
+        cd testTop/pyTestsApp/O.linux-x86_64
+        GATEWAY_GETCACHE=YES make -f ../Makefile TOP=../.. T_A=linux-x86_64 runtests \
+          PYTEST_OPTIONS="-v --junit-xml=result-getcache.xml"
+    - name: Collect and show test results
+      run: python .ci/cue.py test-results
+    - name: Generate test summary
+      uses: test-summary/action@v2
+      with:
+        paths: |
+          testTop/pyTestsApp/O.*/*.xml
+      if: always()
     - name: Coverage report
       run: |
-        pip install --break-system-packages gcovr
         mkdir -p coverage
         gcovr --root . --filter 'src/' --txt-summary \
           --gcov-ignore-parse-errors negative_hits.warn_once_per_file \
@@ -207,21 +249,21 @@ jobs:
           --html-details coverage/index.html \
           --cobertura coverage/coverage.xml
         cat coverage/coverage.md >> "$GITHUB_STEP_SUMMARY"
-      if: always() && matrix.coverage
-    - name: Upload coverage report
+      if: always()
+    - name: Upload coverage report and test results
       uses: actions/upload-artifact@v7
       with:
-        name: ${{ matrix.name }} - coverage report
-        path: coverage/
-      if: always() && matrix.coverage
+        name: coverage report
+        path: |
+          coverage/
+          testTop/pyTestsApp/O.*/*.tap
+          testTop/pyTestsApp/O.*/*.xml
+      if: always()
 
-  # Documentation (Sphinx, documentation/): HTML site, kept as a tar artifact, and deployed to
-  # GitHub Pages on pushes to the default branch or to reimplement-using-rsrv.
-  # (Needs Settings -> Pages -> Source "GitHub Actions", and the github-pages environment
-  # allowing that branch.)
   docs:
     name: Documentation
     runs-on: ubuntu-26.04
+    if: github.event_name != 'workflow_dispatch' || !inputs.coverage
     steps:
     - uses: actions/checkout@v7
     - uses: actions/setup-python@v7
