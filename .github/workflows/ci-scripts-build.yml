@@ -80,10 +80,12 @@ jobs:
           # Gateway built for gcov coverage (dependencies uninstrumented): a summary of the
           # coverage of src/ by the tests in the job summary, the full report as an artifact.
           # GATE_COVERAGE: the gateway writes the counters itself before std::_Exit().
+          # -fprofile-update=atomic: the gateway runs the same code in many threads at once,
+          # which corrupts gcov's default (non-atomic) counters (gcovr: "negative hits").
           - os: ubuntu-26.04
             cmp: gcc
             configuration: default
-            extra: "CMD_CPPFLAGS=-DGATE_COVERAGE 'CMD_CFLAGS=--coverage -O0' 'CMD_CXXFLAGS=--coverage -O0' CMD_LDFLAGS=--coverage"
+            extra: "CMD_CPPFLAGS=-DGATE_COVERAGE 'CMD_CFLAGS=--coverage -fprofile-update=atomic -O0' 'CMD_CXXFLAGS=--coverage -fprofile-update=atomic -O0' CMD_LDFLAGS=--coverage"
             coverage: true
             set: "base-7.0"
             name: "B-7.0 Ub-26 gcc-15 coverage"
@@ -192,6 +194,7 @@ jobs:
         pip install --break-system-packages gcovr
         mkdir -p coverage
         gcovr --root . --filter 'src/' --txt-summary \
+          --gcov-ignore-parse-errors negative_hits.warn_once_per_file \
           --markdown coverage/coverage.md \
           --html-details coverage/index.html \
           --cobertura coverage/coverage.xml
