@@ -17,6 +17,14 @@ gateQueueTest_SRCS += GateQueue.cpp
 gateQueueTest_LIBS += $(EPICS_BASE_HOST_LIBS)
 TESTS += gateQueueTest
 
+# GateFormat.cpp: the DBR_* responses built from the cache, against every request type.
+# Uses Base's own value converters (dbGetConvertRoutine), hence the IOC libraries.
+TESTPROD_HOST += gateFormatTest
+gateFormatTest_SRCS += gateFormatTest.cpp
+gateFormatTest_SRCS += GateFormat.cpp
+gateFormatTest_LIBS += $(EPICS_BASE_IOC_LIBS)
+TESTS += gateFormatTest
+
 TESTSCRIPTS_HOST += $(TESTS:%=%.t)
 
 include $(TOP)/configure/RULES

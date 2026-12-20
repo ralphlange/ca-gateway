@@ -172,6 +172,14 @@ jobs:
       run: python .ci/cue.py build
     - name: Run main module tests
       run: python .ci/cue.py test
+    # The coverage job runs the suite once more with gets answered from the cache
+    # ("getcache"): that mode's conversions are only used then.
+    - name: Run main module tests with getcache
+      run: |
+        cd testTop/pyTestsApp/O.linux-x86_64
+        GATEWAY_GETCACHE=YES make -f ../Makefile TOP=../.. runtests \
+          PYTEST_OPTIONS="-v --junit-xml=result-getcache.xml"
+      if: matrix.coverage
     - name: Collect and show test results
       run: python .ci/cue.py test-results
     - name: Generate test summary

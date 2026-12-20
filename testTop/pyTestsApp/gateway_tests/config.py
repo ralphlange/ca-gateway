@@ -38,6 +38,8 @@ default_pvlist = os.environ.get("GATEWAY_PVLIST", str(WORKING_DIRECTORY / "pvlis
 test_ioc_db = os.environ.get("TEST_DB", str(WORKING_DIRECTORY / "test.db"))
 
 verbose = _boolean_option(os.environ.get("VERBOSE", ""))
+# Servers answer gets from the cache ("getcache") unless a test says otherwise.
+getcache = _boolean_option(os.environ.get("GATEWAY_GETCACHE", ""))
 # Debug logging from the gateway?
 verbose_gateway = _boolean_option(os.environ.get("VERBOSE_GATEWAY", "0"))
 gateway_debug_level = int(os.environ.get("VERBOSE_GATEWAY", "") or "10")

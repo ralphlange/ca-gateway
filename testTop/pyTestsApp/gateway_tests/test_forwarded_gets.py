@@ -62,7 +62,7 @@ def command(gateway, line: str):
 
 def test_get_within_deadband_from_ioc():
     """By default, a get returns the IOC's value, also within the monitor deadband."""
-    with gets_env():
+    with gets_env(getcache=False):
         chid = connect("gateway:gt:val")
         assert ca.get(chid, timeout=5.0) == 0.0
         ca.put(chid, 3.0, wait=True, timeout=5.0)  # within MDEL: no monitor update
@@ -98,7 +98,7 @@ def test_get_within_deadband_from_cache():
 def test_getholdoff():
     """A get sooner than getholdoff after the previous one waits, then gets the IOC's value."""
     holdoff = 2.0
-    with gets_env(getholdoff=holdoff):
+    with gets_env(getcache=False, getholdoff=holdoff):
         chid = connect("gateway:gt:val")
         start = time.monotonic()
         assert ca.get(chid, timeout=5.0) == 0.0
@@ -131,7 +131,7 @@ CLIENT = textwrap.dedent(
 def test_client_gone_while_get_pending(how):
     """A channel cleared, or a client gone, while its get waits for getholdoff: the gateway
     drops the get and goes on serving."""
-    with gets_env(getholdoff=3.0) as gateway:
+    with gets_env(getcache=False, getholdoff=3.0) as gateway:
         env = dict(os.environ)
         proc = subprocess.run(
             [sys.executable, "-c", CLIENT, "gateway:gt:val", how],

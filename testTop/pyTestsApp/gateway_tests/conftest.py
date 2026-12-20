@@ -332,6 +332,11 @@ def run_gateway(
     if beacon_addrlist:
         server["addrlist"] = beacon_addrlist
         server["autoaddrlist"] = False
+    # GATEWAY_GETCACHE=YES runs the tests with gets answered from the cache ("getcache"),
+    # which exercises the cache's conversions (CI's coverage job runs the suite both ways).
+    # A test's own server_options decide, if they say.
+    if config.getcache:
+        server["getcache"] = True
     if server_options:
         server.update(server_options)
     gateway_config = {
