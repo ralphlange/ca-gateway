@@ -1792,7 +1792,9 @@ static GateView* get_view_locked(GateServer* srv, const std::string& name,
     view->chan = chan;
     view->asg = m.asg;
     view->asl = m.asl;
-    long as_status = asAddMember(&view->asMember, m.asg.c_str());
+    // asLib keeps the group name pointer (asAddMember() doesn't copy it, and asInitialize()
+    // compares it on every reload): the view's own copy, never moved, not the caller's.
+    long as_status = asAddMember(&view->asMember, view->asg.c_str());
     if (as_status && as_status != S_asLib_asNotActive)
         errlogPrintf("gateway: asAddMember('%s', as_group='%s') failed (status=%ld)\n",
                      name.c_str(), m.asg.c_str(), as_status);
@@ -3188,7 +3190,9 @@ extern "C++" bool gate_init_stats(const std::string& server, const std::string& 
         init(*entry);
         entry->servers.insert(srv);
         entry->asg = ag;
-        long as_status = asAddMember(&entry->asMember, ag.c_str());
+        // The entry's own copy (asLib keeps the pointer, see claim_view_locked()), not `ag`,
+        // a local of this function.
+        long as_status = asAddMember(&entry->asMember, entry->asg.c_str());
         if (as_status && as_status != S_asLib_asNotActive)
             errlogPrintf("gateInitStats: asAddMember('%s', as_group='%s') failed (status=%ld)\n",
                          full.c_str(), ag.c_str(), as_status);

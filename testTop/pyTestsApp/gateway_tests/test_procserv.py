@@ -220,12 +220,16 @@ def test_under_procserv():
             assert wait_for_gateway(), "gateway didn't start under procServ"
             assert get("ioc:passive0") is not None
 
+            pos = len(console.output)
             console.send(b"gateRouteReport\r")
-            pos = console.expect(b"server 'gw'")
+            pos = console.expect(b"gets: from the IOCs", since=pos)  # the report's own output
 
-            # Kill command: SIGTERM, an orderly exit, and a restart.
+            # Kill command: SIGTERM, an orderly exit (status 0: the exit watchdog would give 1),
+            # and a restart. procServ reports the status; the gateway's own last words
+            # ("signal 15, exiting") can be lost, as procServ stops relaying output once the
+            # child is gone.
             console.send(b"\x18")
-            pos = console.expect(b"signal 15, exiting", since=pos)
+            pos = console.expect(b"Normal exit status = 0", since=pos)
             pos = console.expect(b"gateStart: CA server running", since=pos)
             assert wait_for_gateway(), "gateway didn't come back after the kill command"
 
