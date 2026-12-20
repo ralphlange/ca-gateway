@@ -86,14 +86,19 @@ and the client searches for it again.
 as these are fixed when a channel connects.)
 If the PV is connected but its first updates haven't arrived,
 the client's channel connects,
-and reads fail until data arrives.
+and monitors get their first update once data arrives.
+(Reads are forwarded to the IOC, see below;
+from a GW Server with ``getcache`` they fail until data arrives.)
 
 Reading and monitoring
 ----------------------
 
-Reads are answered from the data and properties the gateway received last,
-in whatever form the client asks for.
-They don't cause any traffic to the IOC.
+Reads are forwarded to the IOC, which answers them with its current value,
+as if the client had asked it directly
+(see :doc:`architecture` for why, and for reads sharing one request to the IOC).
+A GW Server with ``getcache`` answers them instead from the data and properties the gateway received last,
+in whatever form the client asks for,
+without any traffic to the IOC.
 
 A client monitor with the usual event mask, value and alarm
 (the default of ``camonitor``, CS-Studio and most other clients),

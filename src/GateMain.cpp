@@ -162,7 +162,15 @@ static const iocshFuncDef riDef = GATE_IOCSH_FUNCDEF("gateSetReconnectInhibit", 
     "Minimum time between beacon anomalies for reconnected upstream channels (default 300 s; 0: none)");
 static void riCall(const iocshArgBuf *a) { gate_set_reconnect_inhibit_cmd(a[0].dval); }
 
+static const iocshArg gmA0 = { "server", iocshArgString }, gmA1 = { "mode", iocshArgString },
+                      gmA2 = { "holdoff", iocshArgDouble };
+static const iocshArg * const gmAs[] = { &gmA0, &gmA1, &gmA2 };
+static const iocshFuncDef gmDef = GATE_IOCSH_FUNCDEF("gateSetGetMode", 3, gmAs,
+    "How a server answers gets: \"upstream\" (default; at most one per PV and holdoff seconds) or \"cache\"");
+static void gmCall(const iocshArgBuf *a) { gate_set_get_mode_cmd(a[0].sval, a[1].sval, a[2].dval); }
+
 void gateIocRegister(void) {
+    iocshRegister(&gmDef, gmCall);
     iocshRegister(&clDef, clCall);
     iocshRegister(&svDef, svCall);
     iocshRegister(&stDef, stCall);

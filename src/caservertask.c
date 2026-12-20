@@ -1307,6 +1307,7 @@ static void destroyAllChannels (
             freeListFree (rsrvEventFreeList, pevext);
         }
         rsrvFreePutNotify ( client, pciu->pPutNotify );
+        rsrv_gate_cancel_gets ( client, pciu ); /* GATEWAY PATCH: asynchronous READ_NOTIFY */
         LOCK_CLIENTQ;
         status = bucketRemoveItemUnsignedId ( pCaBucket, &pciu->sid);
         rsrvChannelCount--;
@@ -1404,6 +1405,7 @@ struct client * create_client ( SOCKET sock, int proto )
     ellInit ( & client->chanList );
     ellInit ( & client->chanPendingUpdateARList );
     ellInit ( & client->putNotifyQue );
+    ellInit ( & client->gateGetQue ); /* GATEWAY PATCH: asynchronous READ_NOTIFY */
     memset ( &client->addr, 0, sizeof (client->addr) );
     client->tid = 0;
 

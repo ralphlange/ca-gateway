@@ -55,8 +55,9 @@ Avoid needless traffic from the IOC
 -----------------------------------
 
 While any client has a channel to a PV,
-the gateway subscribes to the PV's value at the IOC, even if the client never monitors it,
-so that reads can be answered from the gateway.
+the gateway subscribes to the PV's value at the IOC, even if the client never monitors it:
+monitors share this subscription,
+and a GW Server with ``getcache`` answers reads from it.
 For a large image, a client that keeps channels open without using them,
 such as a display that is open but hidden,
 still causes the full image traffic between IOC and gateway.

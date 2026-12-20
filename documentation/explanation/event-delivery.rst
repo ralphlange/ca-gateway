@@ -33,6 +33,13 @@ A slow client then only delays itself.
 An update sent to many clients is stored once,
 and shared by all the queues it is in.
 
+The same thread sends the client's other replies that wait for an IOC:
+those to reads forwarded to the IOC
+(see :doc:`architecture`)
+and to writes with completion.
+They are never sent from the thread receiving from the IOC either,
+and go ahead of queued updates.
+
 Limits
 ------
 
@@ -63,3 +70,4 @@ A Channel Access client can ask its server to pause sending updates for a while
 The gateway then holds the client's queue,
 which keeps filling up to its limits,
 and resumes sending when the client asks for it.
+Replies to reads and writes are still sent meanwhile, as by an IOC.

@@ -340,6 +340,13 @@ public:
         if (j->type == JVal::Bool) out = j->b;
         else errors.push_back(where + ": \"" + key + "\" must be true or false");
     }
+    void number(const char* key, double& out) {
+        const JVal* j = get(key);
+        if (!j) return;
+        if (j->type == JVal::Int) out = (double)j->i;
+        else if (j->type == JVal::Double) out = j->d;
+        else errors.push_back(where + ": \"" + key + "\" must be a number");
+    }
     void integer(const char* key, int& out) {
         const JVal* j = get(key);
         if (!j) return;
@@ -551,7 +558,9 @@ void gate_load_config(const char* filename) {
             r.str("access", sc.access);
             r.str("pvlist", sc.pvlist);
             r.unsupported("bcastport", "Channel Access servers receive searches on \"serverport\"");
-            r.unsupported("getholdoff", "not implemented");
+            r.boolean("getcache", sc.spec.getcache);
+            r.number("getholdoff", sc.spec.getholdoff);
+            if (sc.spec.getholdoff < 0) errors.push_back(w + ": \"getholdoff\" can't be negative");
             r.unsupported("acf_client", "ACF INP links are not supported");
             // As p4p's "EPICS_PVA*": the server's CA server settings, overriding the keys above.
             for (const auto& kv : r.passthrough("EPICS_CA"))

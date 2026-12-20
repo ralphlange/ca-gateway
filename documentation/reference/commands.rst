@@ -61,6 +61,7 @@ Setting up
    Running it again replaces the rules;
    if the new file doesn't parse, the previous rules stay in force.
    The rules apply to existing channels too, also when the first file is loaded while the gateway runs.
+   Once the gateway serves, loading a file sends a beacon anomaly, as a route change does (below).
 
 ``gateInitStats <server> <prefix> [<as_group>]``
    Create the statistics PVs on a GW Server, named ``<prefix>`` followed by the statistic's name.
@@ -78,6 +79,11 @@ Routes
 Routes can be changed at any time, before and after ``gateStart``.
 New routes are appended after the existing ones.
 They take effect for new searches and channels at once.
+
+Once the gateway serves, a change sends a beacon anomaly within a second
+(one for all changes made in a row, and subject to ``gateSetReconnectInhibit``),
+as the |v2| did after rereading its pvlist:
+clients still searching for names that were hidden then search again, and find them at once.
 
 ``gateAddPV <server> <pattern> <client> <as_group> <asl> <target>``
    Add an ``ALLOW`` route, or an ``ALIAS`` route if ``<target>`` is not empty.
@@ -129,10 +135,19 @@ Tuning
    ``0`` means forever.
 
 ``gateSetReconnectInhibit <seconds>``
-   The minimum time between two beacon anomalies the gateway sends when PVs reconnect.
-   A reconnect within that time gets its beacon anomaly once the time has passed.
+   The minimum time between two beacon anomalies the gateway sends when PVs reconnect
+   or the configuration changes.
+   One requested within that time is sent once the time has passed.
    Default 300 seconds;
    ``0`` means a beacon anomaly for every reconnect.
+
+``gateSetGetMode <server> <mode> <holdoff>``
+   How a GW Server answers reads:
+   ``upstream`` forwards them to the IOC (the default),
+   at most one per PV and ``<holdoff>`` seconds (``0``: no limit);
+   ``cache`` answers them from the gateway's cache.
+   The same as the GW Server's ``getcache`` and ``getholdoff`` in the configuration file;
+   applies to reads from then on.
 
 ``gateSetQueueLimits <maxElements> <maxBytes> <policy>``
    Limit the queue of updates waiting to be sent to each client.
@@ -180,7 +195,7 @@ Reports
 -------
 
 ``gateRouteReport [<server>]``
-   List all GW Servers, or one, with their interfaces, ports, GW Clients and routes.
+   List all GW Servers, or one, with their interfaces, ports, GW Clients, how they answer reads, and routes.
 
 ``gateAsTest <server> <pv> <user> <peer> <roles>``
    Show what a client would get for ``<pv>`` on ``<server>``,

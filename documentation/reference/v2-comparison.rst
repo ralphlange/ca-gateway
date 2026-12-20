@@ -62,8 +62,10 @@ Everything else is configured in the configuration file or with shell commands.
      - None needed:
        each client's own event mask is honoured.
    * - ``-no_cache``
-     - None.
-       Gets are answered from the gateway's subscription, which is kept up to date.
+     - The default:
+       reads are forwarded to the IOC
+       (GW Server ``getcache`` answers them from the cache, as the |v2| did without ``-no_cache``;
+       ``getholdoff`` limits how often they reach the IOC).
    * - ``-command <file>``, ``-report <file>``
      - Shell commands (``gateRouteReport``, ``gateQueueReport``, ``casr``).
    * - ``-log <file>``
@@ -130,13 +132,25 @@ Features
    * - Restarting after a crash
      - ``-server`` mode
      - procServ
+   * - Reads
+     - From the cache; with ``-no_cache`` from the IOC
+     - From the IOC; with ``getcache`` from the cache.
+       Within a monitor deadband, the cached value can differ from the IOC's;
+       see :doc:`../explanation/architecture`
    * - Alarm acknowledgement state (``DBR_STSACK_STRING``)
      - Served (the Alarm Handler works)
-     - Not served (yet);
-       see :doc:`../explanation/architecture`
+     - Served (the Alarm Handler works):
+       reads from the IOC,
+       monitors from a subscription of that type created on demand
+   * - Acknowledging alarms (``DBR_PUT_ACKT``, ``DBR_PUT_ACKS``)
+     - Yes
+     - Yes
    * - Record type (``DBR_CLASS_NAME``)
      - Not served
-     - Not served
+     - Reads from the IOC
+   * - Beacon anomaly after a configuration change
+     - After rereading the pvlist and access file
+     - After a route change or loading an access file
    * - Updates to clients
      - Sent by the server's main loop
      - A queue and a sending thread for each client;

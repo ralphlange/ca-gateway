@@ -555,6 +555,12 @@ def convert(v2, wrapper, env, home, config_dir):
         server["ignoreaddr"] = ignore
     prefix = v2.get("-prefix") or os.uname().nodename or "gateway"
     server["statusprefix"] = prefix + ":"
+    # Without -no_cache, the classic Gateway answered gets from its cache.
+    if not v2.get("-no_cache"):
+        server["getcache"] = True
+        notes.append('gets are answered from the cache ("getcache"), as by the classic Gateway '
+                      "without -no_cache: within a monitor deadband, the cached value can differ "
+                      'from the IOC\'s; remove "getcache" to forward gets to the IOCs')
 
     # Files: the defaults are gateway.access/gateway.pvlist/gateway.command, if they exist in
     # the home directory.
@@ -607,7 +613,6 @@ def convert(v2, wrapper, env, home, config_dir):
             ("-connect_timeout", "a search is answered as soon as the PV is connected"),
             ("-mask", "subscriptions to IOCs follow the clients' event masks"),
             ("-archive", "subscriptions to IOCs follow the clients' event masks"),
-            ("-no_cache", "the cache is always up to date"),
             ("-command", "use the gateway's shell (gateRouteReport, gateLoadAccess, ...)"),
             ("-report", "use the gateway's shell (gateRouteReport, gateQueueReport, casr)"),
             ("-debug", "no debug levels")):

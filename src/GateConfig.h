@@ -42,6 +42,8 @@ struct GateServerSpec {
     bool autoaddrlist = true;            // automatic beacon destinations
     std::vector<std::string> ignoreaddr;
     int port = 0;                        // "serverport"; 0: from the environment
+    bool getcache = false;               // "getcache": gets from the cache, not the IOC
+    double getholdoff = 0;               // "getholdoff": seconds between forwarded gets of a PV
     // rsrv's settings for all servers ("EPICS_CAS_BEACON_PERIOD", ...), from "EPICS_CA*" keys,
     // as p4p's "EPICS_PVA*" server keys; set when rsrv starts. (Keys for the settings above
     // are read into them.)

@@ -146,12 +146,31 @@ void gate_queue_purge_owner(GateClientQueue* q, const void* owner) {
 
 static void gate_queue_reader(void* arg) {
     GateClientQueue* q = (GateClientQueue*)arg;
+    {
+        std::lock_guard<std::mutex> lock(q->mtx);
+        q->readerId = (void*)epicsThreadGetIdSelf();
+    }
     for (;;) {
         GateClientQueue::Entry e;
         {
             std::unique_lock<std::mutex> lock(q->mtx);
-            q->cv.wait(lock, [q]{ return q->stop || (!q->q.empty() && !q->flowCtrl); });
+            q->cv.wait(lock, [q]{
+                return q->stop || (q->laborPending && q->laborFunc) ||
+                       (!q->q.empty() && !q->flowCtrl);
+            });
             if (q->stop) break;
+            if (q->laborPending && q->laborFunc) {
+                void (*func)(void*) = q->laborFunc;
+                void* arg = q->laborArg;
+                q->laborPending = false;
+                q->laborRunning = true;
+                lock.unlock();
+                func(arg); // sends replies: may block on the client's socket, like an event
+                lock.lock();
+                q->laborRunning = false;
+                q->laborCv.notify_all();
+                continue;
+            }
             e = std::move(q->q.front());
             gate_queue_erase_locked(q, q->q.begin());
             q->inFlight = e.owner;
@@ -237,6 +256,40 @@ void gate_queue_set_flow_ctrl(void* handle, int on) {
         q->flowCtrl = (on != 0);
     }
     if (!on) q->cv.notify_one();
+}
+
+// rsrv's extra labor (gateShim.c's db_add_extra_labor_event()/db_post_extra_labor()/
+// db_flush_extra_labor_event()), run by the reader thread: see GateClientQueue::laborFunc.
+void gate_queue_set_labor(void* handle, void (*func)(void*), void* arg) {
+    GateClientQueue* q = (GateClientQueue*)handle;
+    if (!q) return;
+    std::lock_guard<std::mutex> lock(q->mtx);
+    q->laborFunc = func;
+    q->laborArg = arg;
+    if (!func) q->laborPending = false;
+}
+
+int gate_queue_post_labor(void* handle) {
+    GateClientQueue* q = (GateClientQueue*)handle;
+    if (!q) return 0;
+    {
+        std::lock_guard<std::mutex> lock(q->mtx);
+        if (!q->started || q->stop) return 0;
+        if (!q->laborFunc) return 1; // turned off (client going away): nothing to do
+        q->laborPending = true;
+    }
+    q->cv.notify_one();
+    return 1;
+}
+
+// As a real dbEvent.c's: returns once no labor is in progress (rsrv then frees what the
+// labor used, e.g. a put-notify, a channel, the client). Not from the labor itself.
+void gate_queue_flush_labor(void* handle) {
+    GateClientQueue* q = (GateClientQueue*)handle;
+    if (!q) return;
+    std::unique_lock<std::mutex> lock(q->mtx);
+    if (q->readerId == (void*)epicsThreadGetIdSelf()) return;
+    q->laborCv.wait(lock, [q]{ return !q->laborRunning; });
 }
 
 // gateSetQueueLimits <maxElements> <maxBytes> <policy>: bounds each downstream client's

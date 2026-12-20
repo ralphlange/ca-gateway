@@ -207,6 +207,18 @@ void dbChannel_put_notify(struct dbChannel *chan, int buffer_type, const void *p
 }
 
 /*
+ * The vendored rsrv's asynchronous READ_NOTIFY (a GATEWAY PATCH, see rsrv_gate_read_notify()
+ * in camessage.c and server.h): a get forwarded to the upstream IOC.
+ */
+int dbChannel_get_notify(struct dbChannel *chan, short dbrType, unsigned long count,
+                         dbChannelGetNotifyDone *done, void *arg) {
+    struct dbChannelGate *gchan = (struct dbChannelGate *)((char*)chan - offsetof(struct dbChannelGate, chan));
+    return gate_get_notify(gchan->gateHandle, dbrType, count, (gate_get_notify_callback *)done, arg);
+}
+void dbChannel_get_notify_cancel(void *arg) { gate_get_notify_cancel(arg); }
+void dbChannel_get_notify_release(void *result) { gate_get_notify_release(result); }
+
+/*
  * rsrv calls the real dbNotifyCancel() before freeing a busy put-notify (client going away,
  * or a new put while one is pending). Base's needs a record and dbProcessNotify()'s state;
  * here, the put-notify is gate_put_notify()'s, keyed by the processNotify (user_arg above).
@@ -226,9 +238,9 @@ void dbNotifyCancel(processNotify *ppn) {
  * GateLogic.cpp's GateClientQueue for why that decoupling matters (one slow client must not
  * stall an upstream circuit).
  *
- * db_post_extra_labor() below still invokes the registered extra-labor callback
- * (rsrv_extra_labor) synchronously on the calling thread rather than routing it through that
- * queue -- it carries no event payload and rsrv only uses it to flush put-notify completions.
+ * The extra labor (rsrv_extra_labor(): put-notify and asynchronous get replies, access
+ * rights updates) runs on the queue's reader thread as well, as on a real event task: it is
+ * posted from upstream (libca) threads, which must never send to a client themselves.
  */
 struct GateEventCtx {
     EXTRALABORFUNC *extraLaborFunc;
@@ -249,8 +261,11 @@ dbEventSubscription db_add_event(dbEventCtx ctx, struct dbChannel *chan, EVENTFU
      * it must be invoked with the real dbChannel* (chan) -- NOT our internal handle -- since
      * read_reply() calls dbChannel_get_count(dbch, ...), which does pointer arithmetic on
      * dbch assuming it's really the `chan` member embedded in a dbChannelGate. */
+    /* rsrv's user_arg is the subscription's struct event_ext, which has the requested type. */
+    int dbrType = user_arg ? (int)((struct event_ext *)user_arg)->msg.m_dataType : -1;
     return (dbEventSubscription)gate_add_event(gchan->gateHandle, (gate_event_callback*)user_sub,
-                                               user_arg, chan, select, gctx ? gctx->queue : NULL);
+                                               user_arg, chan, select, gctx ? gctx->queue : NULL,
+                                               dbrType);
 }
 
 void db_cancel_event(dbEventSubscription sub) { gate_cancel_event((void*)sub); }
@@ -264,7 +279,10 @@ void db_event_disable(dbEventSubscription sub) {}
 void db_post_single_event(dbEventSubscription sub) {}
 int db_post_extra_labor(dbEventCtx ctx) {
     struct GateEventCtx *gctx = (struct GateEventCtx *)ctx;
-    if (gctx && gctx->extraLaborFunc) gctx->extraLaborFunc(gctx->extraLaborArg);
+    if (!gctx) return 0;
+    /* Only without a reader thread (none yet, or gone) right here. */
+    if (!gate_queue_post_labor(gctx->queue) && gctx->extraLaborFunc)
+        gctx->extraLaborFunc(gctx->extraLaborArg);
     return 0;
 }
 /*
@@ -279,10 +297,15 @@ int db_add_extra_labor_event(dbEventCtx ctx, EXTRALABORFUNC *func, void *arg) {
     if (gctx) {
         gctx->extraLaborFunc = func;
         gctx->extraLaborArg = arg;
+        gate_queue_set_labor(gctx->queue, func, arg);
     }
     return DB_EVENT_OK;
 }
-void db_flush_extra_labor_event(dbEventCtx ctx) {}
+/* Waits for extra labor in progress, as Base's does: rsrv then frees what it used. */
+void db_flush_extra_labor_event(dbEventCtx ctx) {
+    struct GateEventCtx *gctx = (struct GateEventCtx *)ctx;
+    if (gctx) gate_queue_flush_labor(gctx->queue);
+}
 /* CA_PROTO_EVENTS_OFF/EVENTS_ON (events_off_action/events_on_action, camessage.c): now really
  * implemented, by pausing/resuming this client's queue reader instead of being a no-op. */
 void db_event_flow_ctrl_mode_on(dbEventCtx ctx) {

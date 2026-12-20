@@ -353,10 +353,20 @@ def test_environment_settings(tmp_path):
 
 def test_unsupported_options_are_noted(tmp_path):
     _, _, notes = configuration(
-        ["-mask", "val", "-connect_timeout", "2", "-command", "cmds", "-no_cache"], {},
+        ["-mask", "val", "-connect_timeout", "2", "-command", "cmds"], {},
         str(tmp_path))
-    for option in ("-mask", "-connect_timeout", "-command", "-no_cache"):
+    for option in ("-mask", "-connect_timeout", "-command"):
         assert any(n.startswith(option + " ignored") for n in notes)
+
+
+def test_no_cache(tmp_path):
+    """The classic Gateway answered gets from its cache unless -no_cache."""
+    cfg, _, notes = configuration([], {}, str(tmp_path))
+    assert cfg["servers"][0]["getcache"] is True
+    assert any("getcache" in n for n in notes)
+    cfg, _, notes = configuration(["-no_cache"], {}, str(tmp_path))
+    assert "getcache" not in cfg["servers"][0]
+    assert not any("getcache" in n for n in notes)
 
 
 # --- running ------------------------------------------------------------------------------

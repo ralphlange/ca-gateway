@@ -193,7 +193,19 @@ A Gateway Server is a set of network interfaces on which the gateway accepts Cha
    More routes, appended after those of the ``pvlist`` file.
    See `Routes`_.
 
-``bcastport``, ``getholdoff``, ``acf_client``
+``getcache`` (boolean, default ``false``)
+   Answer reads from the gateway's cache instead of forwarding them to the IOC,
+   as the |v2| did unless started with ``-no_cache``.
+   Faster, but within a record's monitor deadband the cached value can differ from the IOC's:
+   see :doc:`../explanation/architecture`.
+   Reads of ``DBR_STSACK_STRING`` and ``DBR_CLASS_NAME`` are forwarded anyway.
+
+``getholdoff`` (number, seconds, default ``0``)
+   As in p4p: a read forwarded to the IOC sooner than this after the previous one of the same PV
+   waits until this time has passed, sharing the reply with other reads made meanwhile.
+   Limits the load that clients reading a PV in a tight loop put on its IOC.
+
+``bcastport``, ``acf_client``
    Accepted with a warning;
    not supported.
 

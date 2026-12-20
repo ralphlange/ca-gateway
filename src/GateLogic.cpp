@@ -51,6 +51,12 @@ struct GateData {
     short status = 0;
     short severity = 0;
     epicsTimeStamp stamp = {0, 0};
+    // `data` is a complete reply of type dbrType, as the IOC sent it, for exactly that type:
+    // a forwarded get's result (gate_get_notify()), or an event of a DBR_STSACK_STRING
+    // subscription. Otherwise it is a DBR_TIME_<native> event, which gate_get_count() converts.
+    bool exact = false;
+    // A forwarded get that failed: gate_get_count() reports the failure to the client.
+    bool failed = false;
 };
 
 // The Gateway's own data subscription, held while at least one downstream client claims the
@@ -67,6 +73,11 @@ struct GateData {
 // keeps CTRL/GR-formatted responses accurate for e.g. a plain DBE_VALUE-only downstream
 // monitor after a .HIHI change upstream.
 static const unsigned int GATE_DATA_MASK = DBE_VALUE | DBE_ALARM;
+// A DBR_STSACK_STRING subscription's key in GateChannel::maskSubs: its mask plus this bit, so
+// that it never takes the place of the DBR_TIME subscription with the same mask.
+static const unsigned int GATE_STSACK_KEY = 0x10000u;
+
+struct PendingGet; // a get forwarded to the upstream IOC, see gate_get_notify()
 
 // How long an upstream subscription is kept after it stops being used (its last downstream
 // subscriber left; for the data subscription and property watcher: the last downstream client
@@ -261,6 +272,10 @@ struct GateChannel {
     struct MaskSub : std::enable_shared_from_this<MaskSub> {
         evid caEvid = NULL; // NULL until the upstream subscription exists (channel connected)
         unsigned int mask = 0;
+        // A DBR_STSACK_STRING subscription (alarm acknowledgement state, for clients asking
+        // for that type, such as the Alarm Handler), created on demand, as the classic
+        // Gateway did; otherwise DBR_TIME_<native>.
+        bool stsack = false;
         struct GateChannel* gchan = nullptr;
         std::shared_ptr<GateData> lastData;
         // Idle-sweep bookkeeping (sweep_idle_subscriptions(), guarded by gchan->maskMutex).
@@ -293,6 +308,12 @@ struct GateChannel {
         std::mutex mtx;
     };
     std::map<unsigned int, std::shared_ptr<MaskSub>> maskSubs;
+    // Gets forwarded to the upstream IOC (gate_get_notify()), by requested (type, count): later
+    // ones join a pending one. lastGet: when the last one was sent, for the server's
+    // getholdoff. Guarded by g_getMutex.
+    std::map<std::pair<int, unsigned long>, std::shared_ptr<PendingGet>> pendingGets;
+    std::chrono::steady_clock::time_point lastGet;
+    bool anyGet = false;
     // The DBE_PROPERTY property watcher (see GATE_DATA_MASK's comment); exists exactly as long
     // as the GATE_DATA_MASK entry in maskSubs has an upstream subscription. Its own object
     // (the subscription's callback argument), so that, like MaskSub::released, a late event of
@@ -996,6 +1017,10 @@ struct GateServer {
     int port = 0;                          // 0: rsrv's default (default_server_port())
     // Its "EPICS_CA*" settings that rsrv has once for all servers (GateServerSpec::env).
     std::map<std::string, std::string> rsrvEnv;
+    // Gets: answered from the cache ("getcache"), or forwarded to the IOC (the default, as in
+    // p4p's gateway), at most one per PV and getHoldoff seconds (p4p's "getholdoff").
+    std::atomic<bool> getCache{false};
+    std::atomic<double> getHoldoff{0.0};
     // Guarded by routesMutex. A server whose routes were never configured (no "pvlist" or
     // "pvs", no route command) allows everything, as p4p's default pvlist ".* ALLOW";
     // once configured, even an empty list (e.g. after gateClearRoutes) denies everything.
@@ -1127,9 +1152,14 @@ static void ca_event_cb(struct event_handler_args args) {
     // One upstream update received, regardless of how many downstream clients it's fanned out
     // to below (that fan-out is what g_downstreamRate counts instead).
     g_upstreamRate.record(sz);
-    int dbf = gate_dbr_to_dbf(args.type);
-    gate_format_extract_time(dbf, args.dbr, &newData->status, &newData->severity, &newData->stamp);
-    bool isProperty = (msub->mask & DBE_PROPERTY) != 0;
+    if (msub->stsack) {
+        newData->exact = true; // served as it is, to the DBR_STSACK_STRING monitors
+    } else {
+        int dbf = gate_dbr_to_dbf(args.type);
+        gate_format_extract_time(dbf, args.dbr, &newData->status, &newData->severity, &newData->stamp);
+    }
+    // A DBR_STSACK_STRING event carries no properties to wait for (see refresh_static_meta()).
+    bool isProperty = (msub->mask & DBE_PROPERTY) != 0 && !msub->stsack;
     {
         // See MaskSub::mtx's comment: setting lastData and delivering to the current
         // userSubs must happen as one atomic step (skipped here for a DBE_PROPERTY mask,
@@ -1156,7 +1186,7 @@ static void ca_event_cb(struct event_handler_args args) {
             }
         }
     }
-    if (msub->mask == GATE_DATA_MASK) {
+    if (msub->mask == GATE_DATA_MASK && !msub->stsack) {
         GateChannel* gchan = msub->gchan;
         std::lock_guard<std::mutex> lock(gchan->readyMutex);
         // A late event of a data subscription the sweep already cancelled must not mark the
@@ -1182,6 +1212,7 @@ static void subscribe_mask_sub_locked(GateChannel* gchan, GateChannel::MaskSub* 
     if (msub->caEvid || ca_state(gchan->caChid) != cs_conn) return;
     short native = ca_field_type(gchan->caChid);
     short time_type = (short)(native + 14); // DBR_TIME_STRING(14) + native basic type (0..6)
+    if (msub->stsack) time_type = DBR_STSACK_STRING; // one string value, whatever the native type
     // Count 0 = autosize: the real upstream IOC then reports each event's actual
     // current element count (e.g. a waveform's NORD), not the fixed native max
     // (NELM). Requesting a fixed count instead pins every delivered GateData::count
@@ -1197,13 +1228,16 @@ static void subscribe_mask_sub_locked(GateChannel* gchan, GateChannel::MaskSub* 
 // Returns the MaskSub for `select`, creating it (and, if connected, its upstream
 // subscription) on first use. Used both for downstream-requested masks (gate_add_event) and
 // for the data subscription (ensure_subscriptions_locked()). Caller holds gchan->maskMutex.
-static std::shared_ptr<GateChannel::MaskSub> get_or_create_mask_sub_locked(GateChannel* gchan, unsigned int select) {
-    auto it = gchan->maskSubs.find(select);
+static std::shared_ptr<GateChannel::MaskSub> get_or_create_mask_sub_locked(GateChannel* gchan, unsigned int select,
+                                                                         bool stsack = false) {
+    unsigned int key = select | (stsack ? GATE_STSACK_KEY : 0u);
+    auto it = gchan->maskSubs.find(key);
     if (it != gchan->maskSubs.end()) return it->second;
     auto msub = std::make_shared<GateChannel::MaskSub>();
     msub->mask = select;
+    msub->stsack = stsack;
     msub->gchan = gchan;
-    gchan->maskSubs[select] = msub;
+    gchan->maskSubs[key] = msub;
     subscribe_mask_sub_locked(gchan, msub.get());
     return msub;
 }
@@ -1275,6 +1309,18 @@ static void request_beacon_anomaly() {
         g_beaconLast = now;
     }
     rsrv_gate_beacon_anomaly();
+}
+
+// A route or the access security file changed while serving (gateAddPV and the other route
+// commands, gateLoadPVList, gateLoadAccess, gateLoadConfig): names hidden before may be
+// served now, and clients still searching for them find them at once after a beacon anomaly,
+// as with the classic Gateway, which sent one after rereading its pvlist and access file.
+// Taken by the sweep thread, so that all changes of one command (or of a script's commands
+// run in a row) give one anomaly, not one now and another after the reconnect inhibit time.
+static std::atomic<bool> g_configChanged{false};
+
+static void config_changed() {
+    if (g_started.load(std::memory_order_acquire)) g_configChanged = true;
 }
 
 // Called once per sweep.
@@ -1413,6 +1459,7 @@ static bool channel_expired_locked(const GateChannel* c, std::chrono::steady_clo
 // views go with it; drop_unused_channels() clears it.
 static void sweep_idle_subscriptions() {
     forward_disconnects();
+    if (g_configChanged.exchange(false)) request_beacon_anomaly();
     send_deferred_beacon_anomaly();
     auto now = std::chrono::steady_clock::now();
     auto delay = std::chrono::duration<double>(g_unsubscribeDelay.load());
@@ -1471,7 +1518,7 @@ static void sweep_idle_subscriptions() {
                     std::lock_guard<std::mutex> l(msub->mtx);
                     idle = msub->userSubs.empty();
                 }
-                if (msub->mask == GATE_DATA_MASK) idle = idle && !claimed;
+                if (msub->mask == GATE_DATA_MASK && !msub->stsack) idle = idle && !claimed;
                 if (!idle) {
                     msub->idle = false;
                     ++it;
@@ -1485,7 +1532,7 @@ static void sweep_idle_subscriptions() {
                     ++it;
                     continue;
                 }
-                if (msub->mask == GATE_DATA_MASK) {
+                if (msub->mask == GATE_DATA_MASK && !msub->stsack) {
                     propWatch.swap(gchan->propWatch);
                     std::lock_guard<std::mutex> l(gchan->readyMutex);
                     msub->released = true;
@@ -2083,6 +2130,8 @@ int gate_get_count(void* handle, int buffer_type, void* pbuffer, long* nRequest,
             // subscription may have staler data.
             auto it = gchan->maskSubs.find(GATE_DATA_MASK);
             if (it == gchan->maskSubs.end()) it = gchan->maskSubs.begin();
+            // Not a DBR_STSACK_STRING subscription's data: STSACK keys sort last.
+            if (it == gchan->maskSubs.end() || it->second->stsack) return -1;
             msub = it->second;
         }
         {
@@ -2090,6 +2139,18 @@ int gate_get_count(void* handle, int buffer_type, void* pbuffer, long* nRequest,
             if (!msub->lastData) return -1;
             data = msub->lastData;
         }
+    }
+    if (data->failed) return -1;
+    if (data->exact) {
+        // A forwarded get's result, or a DBR_STSACK_STRING event: already a complete reply,
+        // of the type the client asked for (an event of another type can't be converted).
+        if (buffer_type != data->dbrType) return -1;
+        long n = data->count;
+        if (*nRequest > 0 && n > *nRequest) n = *nRequest;
+        size_t sz = std::min((size_t)dbr_size_n(buffer_type, n), data->data.size());
+        memcpy(pbuffer, data->data.data(), sz);
+        *nRequest = n;
+        return 0;
     }
     GateStaticMeta meta;
     {
@@ -2196,8 +2257,196 @@ void gate_put_notify_cancel(void* user_arg) {
     g_putNotifyCv.wait(lock, [user_arg] { return g_putNotifyActive.count(user_arg) == 0; });
 }
 
+// --- Gets forwarded to the upstream IOC ---------------------------------------------------
+//
+// As in p4p's gateway, a get from a client is forwarded to the IOC by default: a monitor --
+// the gateway's own subscription included -- only receives what the record posts, and a
+// record doesn't post value changes within its monitor deadband (MDEL, ADEL for DBE_LOG), so
+// a cached value can differ from the IOC's current one for as long as the PV changes slowly.
+// No event mask avoids that; only a get reads the field. (A server with "getcache" answers
+// from the cache, as the classic Gateway did without -no_cache.)
+//
+// The vendored rsrv answers a forwarded READ_NOTIFY asynchronously (rsrv_gate_read_notify()),
+// so a client's other requests go on meanwhile. The get asks the IOC for the client's own
+// type and count, so the reply is exactly the IOC's -- DBR_STSACK_STRING and DBR_CLASS_NAME
+// included, which the cache can't serve: those are forwarded even with "getcache". Gets of the
+// same PV, type and count that arrive while one is pending share it, as in p4p and the
+// classic Gateway's -no_cache. With "getholdoff", one sent sooner than that after the
+// previous one for the same PV waits until the hold-off time has passed (p4p's rule).
+struct PendingGet {
+    std::shared_ptr<GateChannel> chan;
+    int type = 0;
+    unsigned long count = 0;
+    struct Waiter {
+        gate_get_notify_callback* cb;
+        void* arg;
+    };
+    std::vector<Waiter> waiters;
+};
+static std::mutex g_getMutex; // guards PendingGet, GateChannel::pendingGets/lastGet/anyGet, below
+static std::condition_variable g_getCv;
+static std::unordered_map<void*, std::shared_ptr<PendingGet>> g_getWaiters; // by waiter arg
+static std::multiset<void*> g_getActive; // waiter args whose callback is running
+
+// Hands the result (null: failed) to every waiter, outside g_getMutex; each gets its own copy,
+// which the reply releases (gate_get_notify_release()).
+static void complete_get(const std::shared_ptr<PendingGet>& pg, const std::shared_ptr<GateData>& data) {
+    std::vector<PendingGet::Waiter> waiters;
+    {
+        std::lock_guard<std::mutex> lock(g_getMutex);
+        auto& pending = pg->chan->pendingGets;
+        auto it = pending.find(std::make_pair(pg->type, pg->count));
+        if (it != pending.end() && it->second == pg) pending.erase(it);
+        waiters.swap(pg->waiters);
+        for (const auto& w : waiters) {
+            g_getWaiters.erase(w.arg);
+            g_getActive.insert(w.arg);
+        }
+    }
+    for (const auto& w : waiters) {
+        GateData* result;
+        if (data) {
+            result = new GateData(*data);
+        } else {
+            result = new GateData();
+            result->dbrType = pg->type;
+            result->count = 0;
+            result->failed = true;
+        }
+        w.cb(w.arg, result);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_getMutex);
+        for (const auto& w : waiters) g_getActive.erase(g_getActive.find(w.arg));
+    }
+    g_getCv.notify_all();
+}
+
+static void forwarded_get_cb(struct event_handler_args args) {
+    std::unique_ptr<std::shared_ptr<PendingGet>> pg((std::shared_ptr<PendingGet>*)args.usr);
+    std::shared_ptr<GateData> data;
+    if (args.status == ECA_NORMAL && args.dbr) {
+        data = std::make_shared<GateData>();
+        data->dbrType = args.type;
+        data->count = args.count;
+        size_t sz = dbr_size_n(args.type, args.count);
+        data->data.assign((const char*)args.dbr, (const char*)args.dbr + sz);
+        data->exact = true;
+    }
+    complete_get(*pg, data);
+}
+
+// Sends the get (the caller holds no gateway mutex). A failure completes it at once.
+static void send_get(const std::shared_ptr<PendingGet>& pg) {
+    GateChannel* gchan = pg->chan.get();
+    int rc = ECA_DISCONN;
+    if (gchan->caChid && ca_state(gchan->caChid) == cs_conn) {
+        CaContextGuard guard(gchan->caCtx);
+        auto* token = new std::shared_ptr<PendingGet>(pg);
+        rc = ca_array_get_callback(pg->type, pg->count, gchan->caChid, forwarded_get_cb, token);
+        if (rc == ECA_NORMAL) ca_flush_io();
+        else delete token;
+    }
+    if (rc != ECA_NORMAL) complete_get(pg, nullptr);
+}
+
+// Gets waiting for their server's getholdoff: a thread sends each when its time has come.
+static std::mutex g_holdoffMutex;
+static std::condition_variable g_holdoffCv;
+static std::multimap<std::chrono::steady_clock::time_point, std::shared_ptr<PendingGet>> g_holdoffQueue;
+static std::once_flag g_holdoffThreadOnce;
+
+static void holdoff_thread(void*) {
+    std::unique_lock<std::mutex> lock(g_holdoffMutex);
+    for (;;) {
+        if (g_holdoffQueue.empty()) {
+            g_holdoffCv.wait(lock);
+            continue;
+        }
+        auto first = g_holdoffQueue.begin();
+        if (std::chrono::steady_clock::now() < first->first) {
+            g_holdoffCv.wait_until(lock, first->first);
+            continue;
+        }
+        auto pg = first->second;
+        g_holdoffQueue.erase(first);
+        lock.unlock();
+        send_get(pg);
+        lock.lock();
+    }
+}
+
+static void send_get_at(const std::shared_ptr<PendingGet>& pg, std::chrono::steady_clock::time_point when) {
+    std::call_once(g_holdoffThreadOnce, []{
+        epicsThreadCreate("gateGetHoldoff", epicsThreadPriorityMedium,
+                          epicsThreadGetStackSize(epicsThreadStackSmall), holdoff_thread, NULL);
+    });
+    {
+        std::lock_guard<std::mutex> lock(g_holdoffMutex);
+        g_holdoffQueue.emplace(when, pg);
+    }
+    g_holdoffCv.notify_one();
+}
+
+int gate_get_notify(void* handle, int dbr_type, unsigned long count, gate_get_notify_callback* cb,
+                    void* user_arg) {
+    if (is_stat_handle(handle)) return 0;
+    GateView* view = (GateView*)handle;
+    GateServer* srv = view->server;
+    // DBR_STSACK_STRING, DBR_CLASS_NAME: not in the cache, always from the IOC.
+    bool cacheable = dbr_type >= 0 && dbr_type <= DBR_CTRL_DOUBLE;
+    if (srv->getCache.load() && cacheable) return 0;
+    GateChannel* gchan = view->chan.get();
+    if (!gchan->caChid || ca_state(gchan->caChid) != cs_conn) return 0;
+
+    auto holdoff = std::chrono::duration<double>(srv->getHoldoff.load());
+    std::shared_ptr<PendingGet> send;
+    std::chrono::steady_clock::time_point when;
+    {
+        std::lock_guard<std::mutex> lock(g_getMutex);
+        auto& pg = gchan->pendingGets[std::make_pair(dbr_type, count)];
+        if (!pg) {
+            pg = std::make_shared<PendingGet>();
+            pg->chan = view->chan;
+            pg->type = dbr_type;
+            pg->count = count;
+            auto now = std::chrono::steady_clock::now();
+            when = now;
+            if (gchan->anyGet && holdoff.count() > 0 && now - gchan->lastGet < holdoff)
+                when = gchan->lastGet + std::chrono::duration_cast<std::chrono::steady_clock::duration>(holdoff);
+            gchan->lastGet = when;
+            gchan->anyGet = true;
+            send = pg;
+        }
+        pg->waiters.push_back(PendingGet::Waiter{cb, user_arg});
+        g_getWaiters[user_arg] = pg;
+    }
+    if (send) {
+        if (when > std::chrono::steady_clock::now()) send_get_at(send, when);
+        else send_get(send);
+    }
+    return 1;
+}
+
+void gate_get_notify_cancel(void* user_arg) {
+    std::unique_lock<std::mutex> lock(g_getMutex);
+    auto it = g_getWaiters.find(user_arg);
+    if (it != g_getWaiters.end()) {
+        auto& waiters = it->second->waiters;
+        waiters.erase(std::remove_if(waiters.begin(), waiters.end(),
+                                     [user_arg](const PendingGet::Waiter& w) { return w.arg == user_arg; }),
+                      waiters.end());
+        g_getWaiters.erase(it);
+    }
+    g_getCv.wait(lock, [user_arg] { return g_getActive.count(user_arg) == 0; });
+}
+
+void gate_get_notify_release(void* result) {
+    delete (GateData*)result;
+}
+
 void* gate_add_event(void* channel, gate_event_callback* cb, void* user_arg, void* real_dbchan,
-                      unsigned int select, void* queue) {
+                      unsigned int select, void* queue, int dbr_type) {
     GateClientQueue* q = (GateClientQueue*)queue;
     if (is_stat_handle(channel)) {
         GateStatEntry* stat = (GateStatEntry*)channel;
@@ -2237,7 +2486,8 @@ void* gate_add_event(void* channel, gate_event_callback* cb, void* user_arg, voi
     // queued after releasing it, a newer event could get into the client's queue first, and
     // the client would keep the older value until the next change.
     std::unique_lock<std::mutex> maskLock(gchan->maskMutex);
-    auto msub = get_or_create_mask_sub_locked(gchan, select);
+    // A DBR_STSACK_STRING monitor needs that type from the IOC: its own subscription.
+    auto msub = get_or_create_mask_sub_locked(gchan, select, dbr_type == DBR_STSACK_STRING);
     usub->owner = msub.get();
     std::lock_guard<std::mutex> lock(msub->mtx);
     maskLock.unlock(); // registered below before the sweep can see msub's subscribers
@@ -2445,6 +2695,8 @@ static std::unique_ptr<GateServer> build_server(const GateServerSpec& spec, std:
     srv->ignoreAddrs = spec.ignoreaddr;
     srv->port = spec.port;
     srv->rsrvEnv = spec.env;
+    srv->getCache = spec.getcache;
+    srv->getHoldoff = spec.getholdoff;
     return srv;
 }
 
@@ -2625,6 +2877,7 @@ extern "C++" bool gate_add_routes(const std::string& server, const std::vector<G
     std::lock_guard<std::mutex> lock(routesMutex);
     for (auto& r : built) srv->routes.push_back(r);
     srv->explicitRoutes = true;
+    config_changed();
     return true;
 }
 
@@ -2694,13 +2947,34 @@ void gate_clear_routes_cmd(const char* server) {
     std::lock_guard<std::mutex> lock(routesMutex);
     srv->routes.clear();
     srv->explicitRoutes = true;
+    config_changed();
     errlogPrintf("gateClearRoutes: server '%s' has no routes, every name is denied\n", server);
+}
+
+void gate_set_get_mode_cmd(const char* server, const char* mode, double holdoff) {
+    GateServer* srv = find_server(server ? server : "");
+    std::string m = mode ? mode : "";
+    if (!srv) {
+        errlogPrintf("gateSetGetMode: unknown server '%s'\n", server ? server : "");
+    } else if (m != "upstream" && m != "cache") {
+        errlogPrintf("gateSetGetMode: mode must be \"upstream\" or \"cache\"\n");
+    } else if (holdoff < 0) {
+        errlogPrintf("gateSetGetMode: holdoff can't be negative\n");
+    } else {
+        srv->getCache = (m == "cache");
+        srv->getHoldoff = holdoff;
+        errlogPrintf("gateSetGetMode: server '%s' answers gets %s\n", server,
+                     m == "cache" ? "from its cache" : "from the IOCs");
+    }
 }
 
 static void report_server(const GateServer& srv) {
     printf("server '%s': interface %s, clients %s, serverport %d\n", srv.name.c_str(),
            join(srv.interfaces).c_str(), srv.clients.empty() ? "(none)" : join(srv.clients).c_str(),
            (int)effective_port(srv));
+    if (srv.getCache.load()) printf("  gets: from the cache\n");
+    else if (srv.getHoldoff.load() > 0) printf("  gets: from the IOCs, at most one per PV and %g s\n", srv.getHoldoff.load());
+    else printf("  gets: from the IOCs\n");
     for (const auto& kv : srv.rsrvEnv)
         printf("  %s=%s (for all servers)\n", kv.first.c_str(), kv.second.c_str());
     std::lock_guard<std::mutex> lock(routesMutex);
@@ -3034,6 +3308,7 @@ extern "C++" bool gate_load_access_file(const std::string& filename, std::string
     }
     errlogPrintf("gateway: access security file '%s' loaded\n", filename.c_str());
     if (!wasActive && asActive) rsrv_gate_as_activated();
+    config_changed();
     return true;
 }
 

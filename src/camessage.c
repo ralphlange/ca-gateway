@@ -696,6 +696,123 @@ static int read_action ( caHdrLargeArray *mp, void *pPayloadIn, struct client *p
 }
 
 /*
+ * GATEWAY PATCH: asynchronous READ_NOTIFY. An IOC answers a get from its database at once.
+ * The gateway's database shim may instead forward it to the upstream IOC
+ * (dbChannel_get_notify()), so that a get returns the IOC's current value, not the last one
+ * the IOC posted to its monitors (which differs within a monitor deadband). The request waits
+ * in client->gateGetQue; the shim's completion, from any thread, marks it done and posts extra
+ * labor, and rsrv_gate_get_replies(), on the client's event thread, sends the reply with
+ * read_reply(), as for a monitor update. Without read access, read_reply() answers at once,
+ * as before.
+ */
+struct rsrv_gate_get {
+    ELLNODE node;               /* in client->gateGetQue */
+    struct event_ext evext;     /* the request, as read_reply() needs it */
+    struct client *client;
+    void *result;               /* the shim's result, for read_reply()'s field log */
+    int done;
+};
+
+static void rsrv_gate_get_done ( void *arg, void *result )
+{
+    struct rsrv_gate_get *pg = arg;
+    struct client *client = pg->client;
+
+    epicsMutexMustLock ( client->putNotifyLock );
+    pg->result = result;
+    pg->done = TRUE;
+    epicsMutexUnlock ( client->putNotifyLock );
+    db_post_extra_labor ( client->evuser );
+}
+
+static int rsrv_gate_read_notify ( struct client *client, struct channel_in_use *pciu,
+                                   const caHdrLargeArray *mp )
+{
+    struct rsrv_gate_get *pg;
+
+    if ( ! asCheckGet ( pciu->asClientPVT ) ) {
+        return FALSE;
+    }
+    pg = calloc ( 1, sizeof ( *pg ) );
+    if ( ! pg ) {
+        return FALSE;
+    }
+    pg->evext.msg = *mp;
+    pg->evext.pciu = pciu;
+    pg->evext.pdbev = NULL;
+    pg->evext.size = dbr_size_n ( mp->m_dataType, mp->m_count );
+    pg->client = client;
+    /* Queued first: the completion may come before dbChannel_get_notify() returns. */
+    epicsMutexMustLock ( client->putNotifyLock );
+    ellAdd ( &client->gateGetQue, &pg->node );
+    epicsMutexUnlock ( client->putNotifyLock );
+    if ( dbChannel_get_notify ( pciu->dbch, mp->m_dataType, mp->m_count,
+                                rsrv_gate_get_done, pg ) ) {
+        return TRUE;
+    }
+    epicsMutexMustLock ( client->putNotifyLock );
+    ellDelete ( &client->gateGetQue, &pg->node );
+    epicsMutexUnlock ( client->putNotifyLock );
+    free ( pg );
+    return FALSE;
+}
+
+/* On the client's event thread (extra labor): the replies to completed gets. */
+static void rsrv_gate_get_replies ( struct client *client )
+{
+    while ( TRUE ) {
+        struct rsrv_gate_get *pg;
+
+        epicsMutexMustLock ( client->putNotifyLock );
+        pg = (struct rsrv_gate_get *) ellFirst ( &client->gateGetQue );
+        while ( pg && ! pg->done ) {
+            pg = (struct rsrv_gate_get *) ellNext ( &pg->node );
+        }
+        if ( pg ) {
+            ellDelete ( &client->gateGetQue, &pg->node );
+        }
+        epicsMutexUnlock ( client->putNotifyLock );
+        if ( ! pg ) {
+            break;
+        }
+        /* The channel is still there: rsrv_gate_cancel_gets() and then
+         * db_flush_extra_labor_event() (which waits for this) come before it is freed. */
+        read_reply ( &pg->evext, pg->evext.pciu->dbch, TRUE, pg->result );
+        dbChannel_get_notify_release ( pg->result );
+        free ( pg );
+    }
+}
+
+/* Drops the channel's gets, pending or completed but not yet answered, before it is freed. */
+void rsrv_gate_cancel_gets ( struct client *client, struct channel_in_use *pciu )
+{
+    ELLLIST cancelled;
+    struct rsrv_gate_get *pg, *next;
+
+    ellInit ( &cancelled );
+    epicsMutexMustLock ( client->putNotifyLock );
+    for ( pg = (struct rsrv_gate_get *) ellFirst ( &client->gateGetQue ); pg; pg = next ) {
+        next = (struct rsrv_gate_get *) ellNext ( &pg->node );
+        if ( pg->evext.pciu == pciu ) {
+            ellDelete ( &client->gateGetQue, &pg->node );
+            ellAdd ( &cancelled, &pg->node );
+        }
+    }
+    epicsMutexUnlock ( client->putNotifyLock );
+    while ( ( pg = (struct rsrv_gate_get *) ellGet ( &cancelled ) ) ) {
+        void *result;
+        dbChannel_get_notify_cancel ( pg ); /* no completion after this */
+        epicsMutexMustLock ( client->putNotifyLock );
+        result = pg->result;
+        epicsMutexUnlock ( client->putNotifyLock );
+        if ( result ) {
+            dbChannel_get_notify_release ( result );
+        }
+        free ( pg );
+    }
+}
+
+/*
  * read_notify_action()
  */
 static int read_notify_action ( caHdrLargeArray *mp, void *pPayload, struct client *client )
@@ -715,6 +832,11 @@ static int read_notify_action ( caHdrLargeArray *mp, void *pPayload, struct clie
 
     if (mp->m_count > dbChannelFinalElements(pciu->dbch)) {
         mp->m_count = dbChannelFinalElements(pciu->dbch);
+    }
+
+    /* GATEWAY PATCH: forwarded to the upstream IOC, answered when it replies */
+    if ( rsrv_gate_read_notify ( client, pciu, mp ) ) {
+        return RSRV_OK;
     }
 
     evext.msg = *mp;
@@ -1528,6 +1650,7 @@ void rsrv_extra_labor ( void * pArg )
 {
     struct client * pClient = pArg;
     write_notify_reply ( pClient );
+    rsrv_gate_get_replies ( pClient ); /* GATEWAY PATCH: asynchronous READ_NOTIFY */
     sendAllUpdateAS ( pClient );
     cas_send_bs_msg ( pClient, TRUE );
 }
@@ -2000,6 +2123,7 @@ static int clear_channel_reply ( caHdrLargeArray *mp,
          freeListFree(rsrvEventFreeList, pevext);
      }
 
+     rsrv_gate_cancel_gets ( client, pciu ); /* GATEWAY PATCH: asynchronous READ_NOTIFY */
      db_flush_extra_labor_event ( client->evuser );
 
      /*
@@ -2207,6 +2331,7 @@ static void rsrv_gate_cancel_io ( struct client *client, struct channel_in_use *
         }
         freeListFree ( rsrvEventFreeList, pevext );
     }
+    rsrv_gate_cancel_gets ( client, pciu );
     db_flush_extra_labor_event ( client->evuser );
 }
 

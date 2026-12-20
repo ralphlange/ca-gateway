@@ -112,6 +112,9 @@ typedef struct client {
   /* GATEWAY PATCH: access security became active (rsrv_gate_as_activated()): add the asLib
    * clients of channels claimed before, in rsrv_gate_client_work(). Guarded by chanListLock. */
   char gateAsFixup;
+  /* GATEWAY PATCH: READ_NOTIFY requests answered asynchronously (struct rsrv_gate_get in
+   * camessage.c), pending or completed. Guarded by putNotifyLock. */
+  ELLLIST gateGetQue;
 } client;
 
 /* Channel state shows which struct client list a
@@ -269,6 +272,19 @@ void rsrvFreePutNotify ( struct client *pClient,
                         struct rsrv_put_notify *pNotify );
 /* GATEWAY PATCH: see camessage.c */
 void rsrv_gate_client_work ( struct client *client );
+
+/* GATEWAY PATCH: asynchronous READ_NOTIFY (see rsrv_gate_read_notify() in camessage.c). The
+ * gateway's database shim forwards a get to the upstream IOC: dbChannel_get_notify() returns
+ * nonzero if it does, and then calls done(arg, result) exactly once, from any thread, unless
+ * dbChannel_get_notify_cancel(arg) came first (which also waits for a done() in progress).
+ * `result` is what read_reply() passes on to dbChannel_get_count() as its field log; the reply
+ * releases it with dbChannel_get_notify_release(). */
+typedef void (dbChannelGetNotifyDone)(void *arg, void *result);
+int dbChannel_get_notify(struct dbChannel *chan, short dbrType, unsigned long count,
+                         dbChannelGetNotifyDone *done, void *arg);
+void dbChannel_get_notify_cancel(void *arg);
+void dbChannel_get_notify_release(void *result);
+void rsrv_gate_cancel_gets ( struct client *client, struct channel_in_use *pciu );
 
 /* GATEWAY PATCH: a channel claimed while access security was inactive has no asLib client
  * (asAddClient() leaves it NULL), until rsrv_gate_client_work() adds one once access security

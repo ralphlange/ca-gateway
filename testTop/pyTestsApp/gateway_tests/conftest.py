@@ -240,6 +240,7 @@ def run_gateway(
     extra_commands: Optional[List[str]] = None,
     read_only: bool = False,
     beacon_addrlist: Optional[str] = None,
+    server_options: Optional[Dict[str, Any]] = None,
 ) -> Generator[subprocess.Popen, None, None]:
     """
     Starts a gateway process with the provided configuration.
@@ -299,6 +300,9 @@ def run_gateway(
     beacon_addrlist : str, optional
         Send the server's beacons only there ("addr:port"; its "addrlist", with
         "autoaddrlist" off), e.g. to a test's own UDP socket.
+
+    server_options : dict, optional
+        More keys of the server's configuration, e.g. ``{"getcache": True}``.
     """
     tmp_files = []
 
@@ -328,6 +332,8 @@ def run_gateway(
     if beacon_addrlist:
         server["addrlist"] = beacon_addrlist
         server["autoaddrlist"] = False
+    if server_options:
+        server.update(server_options)
     gateway_config = {
         "version": 2,
         "readOnly": read_only,

@@ -139,7 +139,11 @@ Options
      - No ``gateway.killer`` and ``gateway.restart``.
    * - ``-help``
      - Prints the usage.
-   * - ``-connect_timeout``, ``-mask``, ``-archive``, ``-no_cache``, ``-command``, ``-report``, ``-debug``
+   * - ``-no_cache``
+     - Reads forwarded to the IOC, this gateway's default.
+       Without it, the GW Server gets ``"getcache": true``, with a note:
+       reads from the cache, as the |v2| answered them.
+   * - ``-connect_timeout``, ``-mask``, ``-archive``, ``-command``, ``-report``, ``-debug``
      - Ignored, with a note.
        See :doc:`v2-comparison` for why there is no equivalent.
 

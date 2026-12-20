@@ -97,6 +97,16 @@ struct GateClientQueue {
     const void* inFlight = nullptr;
     std::condition_variable inFlightCv;
 
+    // rsrv's "extra labor" (put-notify and asynchronous get replies, access rights updates):
+    // run by the reader thread too, as by a real IOC's event task, so those replies are never
+    // sent from an upstream (libca) thread either. Ahead of queued events, and also while the
+    // client has turned events off. Posting while pending merges: the labor drains everything.
+    void (*laborFunc)(void*) = nullptr;
+    void* laborArg = nullptr;
+    bool laborPending = false;
+    bool laborRunning = false;
+    std::condition_variable laborCv;
+    void* readerId = nullptr; // the reader's epicsThreadId
     // Per-queue counters (aggregate equivalents above).
     unsigned long long pushed = 0, delivered = 0, droppedOldest = 0, droppedNewest = 0;
     size_t depthHigh = 0, bytesHigh = 0;
@@ -127,6 +137,9 @@ void* gate_queue_create(void);
 void gate_queue_start(void* queue, const char* name, unsigned int priority);
 void gate_queue_destroy(void* queue);
 void gate_queue_set_flow_ctrl(void* queue, int on);
+void gate_queue_set_labor(void* queue, void (*func)(void*), void* arg);
+int gate_queue_post_labor(void* queue);    // 0: no reader thread (yet); the caller runs it
+void gate_queue_flush_labor(void* queue);  // waits for labor in progress
 void gate_set_queue_limits_cmd(int maxElements, int maxBytes, const char* policy);
 void gate_queue_report_cmd(int level);
 }

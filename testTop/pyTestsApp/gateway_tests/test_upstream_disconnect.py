@@ -148,8 +148,10 @@ def test_upstream_disconnect_is_forwarded():
             while not stop.is_set():
                 try:
                     pv.get(timeout=0.2, use_monitor=False)
-                except (epics.ca.ChannelAccessException, epics.ca.CASeverityException):
-                    time.sleep(0.05)  # disconnected
+                except (epics.ca.ChannelAccessException, epics.ca.CASeverityException,
+                        epics.ca.ChannelAccessGetFailure):
+                    # Disconnected, or (a get forwarded to the IOC as it went away) failed.
+                    time.sleep(0.05)
 
         poller = threading.Thread(target=poll, daemon=True)
         poller.start()

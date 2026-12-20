@@ -88,7 +88,14 @@ If you changed them, set them with the matching commands
 (``gateSetDeadTimeout``, ``gateSetInactiveTimeout``, ``gateSetDisconnectTimeout``, ``gateSetReconnectInhibit``)
 in the startup script.
 
-Options with no equivalent, such as ``-connect_timeout``, ``-mask`` and ``-no_cache``, can be dropped;
+Reads are forwarded to the IOC by default, as the |v2| did with ``-no_cache``,
+so that they return the IOC's current value also within a record's monitor deadband.
+To answer them from the cache, as the |v2| did without ``-no_cache``,
+give the GW Server ``"getcache": true``;
+to limit how often they reach the IOCs, a ``getholdoff``.
+See :doc:`../explanation/architecture`.
+
+Options with no equivalent, such as ``-connect_timeout`` and ``-mask``, can be dropped;
 :doc:`../reference/v2-comparison` says why.
 
 Convert the pvlist
@@ -156,7 +163,5 @@ Clients
 
 Clients need no change,
 as long as the gateway keeps the address and port of the |v2|.
-One exception:
-an alarm handler (ALH) can't show acknowledgement state through this gateway yet,
-as it doesn't serve ``DBR_STSACK_STRING``
-(see :doc:`../explanation/architecture`).
+Alarm handlers (ALH) work as through the |v2|:
+the acknowledgement state (``DBR_STSACK_STRING``) is served, and acknowledging works.

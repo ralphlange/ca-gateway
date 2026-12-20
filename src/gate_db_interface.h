@@ -36,6 +36,17 @@ void gate_put_notify_cancel(void* user_arg);
 struct dbChannel;
 void dbChannel_put_notify(struct dbChannel* chan, int buffer_type, const void* pbuffer,
                            long no_elements, gate_put_notify_callback* cb, void* user_arg);
+// A get forwarded to the upstream IOC (the vendored rsrv's asynchronous READ_NOTIFY, through
+// gateShim.c's dbChannel_get_notify()). Returns 0 if it isn't forwarded (a server answering
+// gets from its cache, a statistics PV, an unconnected channel): the caller then answers at
+// once from gate_get_count(). Otherwise cb(user_arg, result) follows exactly once, from any
+// thread, unless gate_get_notify_cancel(user_arg) came first (which waits for a cb in
+// progress); `result` goes to gate_get_count() as pfl, then to gate_get_notify_release().
+typedef void (gate_get_notify_callback)(void* user_arg, void* result);
+int gate_get_notify(void* channel, int dbr_type, unsigned long count,
+                    gate_get_notify_callback* cb, void* user_arg);
+void gate_get_notify_cancel(void* user_arg);
+void gate_get_notify_release(void* result);
 // Matches rsrv's real EVENTFUNC/read_reply signature (pArg, dbChannel*, eventsRemaining,
 // db_field_log*) exactly -- `channel` is really a struct dbChannel*, and the last argument is
 // really a GateData* (see GateLogic.cpp's gate_get_count()), not a raw value pointer.
@@ -43,8 +54,10 @@ typedef void (gate_event_callback)(void* user_arg, void* channel, int eventsRema
 // `queue` is the subscribing downstream client's delivery queue (gate_queue_create(), below):
 // events are handed to it rather than written to that client's socket from the upstream
 // thread. NULL falls back to inline delivery.
+// `dbr_type` is the type the client asked for: DBR_STSACK_STRING monitors get their own,
+// on-demand upstream subscription of that type.
 void* gate_add_event(void* channel, gate_event_callback* cb, void* user_arg, void* real_dbchan,
-                      unsigned int select, void* queue);
+                      unsigned int select, void* queue, int dbr_type);
 void gate_cancel_event(void* event_id);
 // How long an unused upstream subscription is kept before being cancelled (gateSetUnsubscribeDelay).
 void gate_set_unsubscribe_delay_cmd(double seconds);
@@ -65,6 +78,10 @@ void gate_queue_start(void* queue, const char* name, unsigned int priority);
 void gate_queue_destroy(void* queue);
 // CA_PROTO_EVENTS_OFF/ON: pause/resume delivery (events keep queueing meanwhile).
 void gate_queue_set_flow_ctrl(void* queue, int on);
+// rsrv's extra labor, run by the queue's reader thread (see GateQueue.h).
+void gate_queue_set_labor(void* queue, void (*func)(void*), void* arg);
+int gate_queue_post_labor(void* queue);
+void gate_queue_flush_labor(void* queue);
 // Queue bounds/overflow policy ("oldest"|"newest") and reporting; see GateLogic.cpp.
 void gate_set_queue_limits_cmd(int maxElements, int maxBytes, const char* policy);
 void gate_queue_report_cmd(int level);
@@ -81,6 +98,9 @@ void gate_add_pv_cmd(const char* server, const char* pattern, const char* client
 void gate_add_deny_cmd(const char* server, const char* pattern, const char* hosts);
 void gate_load_pvlist_cmd(const char* server, const char* filename);
 void gate_clear_routes_cmd(const char* server);
+// gateSetGetMode: how a server answers gets, "upstream" (forwarded to the IOC, at most one per
+// PV and `holdoff` seconds) or "cache".
+void gate_set_get_mode_cmd(const char* server, const char* mode, double holdoff);
 void gate_route_report_cmd(const char* server);
 // gateAsTest: the route and access a client (user, peer) would get for a PV on a server.
 void gate_as_test_cmd(const char* server, const char* pv, const char* user, const char* peer,
