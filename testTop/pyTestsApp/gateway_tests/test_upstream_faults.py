@@ -2,17 +2,17 @@
 Upstream answers a softIoc never gives, from a scriptable IOC (`scripted_ioc.py`): failed
 subscriptions, failed gets, a late first update, a PV that appears only later.
 
-- The gateway's data subscription fails (ECA_GETFAIL instead of its first update): the claim
-  waits the full 10 s for data that never comes, then succeeds; gets forwarded to the IOC
-  work, while a `getcache` server has nothing to answer from (the failed subscription isn't
-  made again).
+- The gateway's data subscription fails (ECA_GETFAIL instead of its first update): through a
+  `getcache` server, the claim waits the full 10 s for data that never comes, then succeeds,
+  and gets have nothing to answer from (the failed subscription isn't made again). A server
+  forwarding gets has no data subscription for a claim: no waiting, and gets work.
 - Its property watcher (DBR_CTRL, DBE_PROPERTY) fails: likewise; a `getcache` server then
   answers DBR_CTRL gets without units or precision, a forwarded get has them.
 - The one-shot metadata refresh after a property event fails: the event is still delivered.
 - A forwarded get fails: the client gets the failure, the circuit stays up; a `getcache`
   server answers from the cache.
-- The first update arrives after the claim gave up waiting: the claim succeeds without data;
-  a `getcache` server answers once it has arrived.
+- The first update arrives after the claim gave up waiting (`getcache`): the claim succeeds
+  without data, and gets are answered once it has arrived.
 - A claim without a search, on a server with two upstream clients, neither connected: it
   waits for the first to connect, and the other one's channel is cleared; if none connects
   within 10 s, the claim is refused.
@@ -88,7 +88,10 @@ def stat(name: str) -> float:
 def test_failed_data_subscription(getcache: bool):
     with faults_env(getcache, "fail event sc:a time") as ioc:
         chid, took = connect("sc:a")
-        assert took >= CLAIM_WAIT - 1.0  # waited for the first data in vain
+        if getcache:
+            assert took >= CLAIM_WAIT - 1.0  # waited for the first data in vain
+        else:
+            assert took < CLAIM_WAIT / 2  # no data subscription for a claim
         ioc.command("put sc:a 5")
         if getcache:
             assert get_fails(chid)
@@ -101,7 +104,10 @@ def test_failed_data_subscription(getcache: bool):
 def test_failed_property_watcher(getcache: bool):
     with faults_env(getcache, "fail event sc:b ctrl"):
         chid, took = connect("sc:b")
-        assert took >= CLAIM_WAIT - 1.0  # waited for the metadata in vain
+        if getcache:
+            assert took >= CLAIM_WAIT - 1.0  # waited for the metadata in vain
+        else:
+            assert took < CLAIM_WAIT / 2  # no property watcher for a claim
         assert ca.get(chid, timeout=5.0) == 0.0
         ctrl = ctrl_vars(chid)
         if getcache:
@@ -149,10 +155,11 @@ def test_late_first_update(getcache: bool):
     delay = CLAIM_WAIT + 3.0
     with faults_env(getcache, f"delay event sc:e any {delay}"):
         chid, took = connect("sc:e")
-        assert CLAIM_WAIT - 1.0 <= took < delay  # gave up waiting, connected without data
         if not getcache:
+            assert took < CLAIM_WAIT / 2  # no data subscription for a claim
             assert ca.get(chid, timeout=5.0) == 0.0
             return
+        assert CLAIM_WAIT - 1.0 <= took < delay  # gave up waiting, connected without data
         assert get_fails(chid)
         deadline = time.monotonic() + delay
         while get_fails(chid):

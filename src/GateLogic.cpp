@@ -372,6 +372,10 @@ struct GateChannel {
     // Gateway's per-PV client-reference counting. While >0, the data subscription and property
     // watcher exist (whenever connected); once 0 for g_unsubscribeDelay, the sweep cancels them.
     std::atomic<int> downstreamRefs{0};
+    // Those of them through a server that answers gets from the cache ("getcache"): only they
+    // need the data subscription and property watcher while nothing monitors the channel (a
+    // server forwarding gets needs no cache: see needs_data()).
+    std::atomic<int> cacheRefs{0};
 
     // `ready` is set once the current data (GATE_DATA_MASK) subscription *and* the current
     // property watcher have both delivered their first event, so a claiming client can wait
@@ -387,12 +391,11 @@ struct GateChannel {
     bool metaReady = false;
     bool ready = false;
 
-    // Caller holds readyMutex.
+    // Caller holds readyMutex. Always wakes the waiters: gate_add_event() waits for metaReady
+    // alone.
     void update_ready_locked() {
-        if (!ready && dataReady && metaReady) {
-            ready = true;
-            readyCv.notify_all();
-        }
+        if (dataReady && metaReady) ready = true;
+        readyCv.notify_all();
     }
 
     GateChannel(const std::string& client_name, const std::string& upstream_name, ca_client_context* ctx)
@@ -401,6 +404,18 @@ struct GateChannel {
         ca_create_channel(upstream_name.c_str(), ca_conn_cb, this, 20, &caChid);
     }
 };
+
+// A put-log sink is configured: caPutLog's old value comes from the cache.
+static std::atomic<bool> g_putLogActive{false};
+
+// Whether a claimed channel needs the data subscription and property watcher even with no
+// monitor: for gets answered from the cache, and for put-logging's old values. A server that
+// forwards gets to the IOC (the default) needs neither, so a claim through it subscribes to
+// nothing; the first monitor brings them (with its mask, see gate_add_event()).
+static bool needs_data(const GateChannel* gchan) {
+    return gchan->downstreamRefs.load() > 0 &&
+           (gchan->cacheRefs.load() > 0 || g_putLogActive.load());
+}
 
 // Keyed by (client name, upstream PV name). Guarded by channelsMutex, as are `clients`, the
 // GateChannel lifetime fields above and `views`.
@@ -432,6 +447,11 @@ struct GateView {
     std::string asg;
     int asl;
     ASMEMBERPVT asMember = NULL;
+    // Downstream claims through this view, and whether they count in chan->cacheRefs (its
+    // server answers gets from the cache). Both guarded by channelsMutex; gateSetGetMode moves
+    // them between the two.
+    int claims = 0;
+    bool cacheCounted = false;
 };
 typedef std::tuple<const GateServer*, std::string, const GateChannel*, std::string, int> ViewKey;
 static std::map<ViewKey, std::unique_ptr<GateView>> views;
@@ -1287,36 +1307,54 @@ static std::shared_ptr<GateChannel::MaskSub> get_or_create_mask_sub_locked(GateC
     return msub;
 }
 
+// Whether a monitor (other than a DBR_STSACK_STRING one, which carries no properties) uses
+// the channel: the property watcher is needed for its events' metadata. Caller holds
+// gchan->maskMutex.
+static bool has_monitors_locked(GateChannel* gchan) {
+    for (auto& kv : gchan->maskSubs) {
+        if (kv.second->stsack) continue;
+        std::lock_guard<std::mutex> lock(kv.second->mtx);
+        if (!kv.second->userSubs.empty()) return true;
+    }
+    return false;
+}
+
+// Creates the property watcher if there is none and the channel is connected; true if this
+// created one. Caller holds gchan->maskMutex.
+static bool ensure_watcher_locked(GateChannel* gchan) {
+    if (gchan->propWatch || ca_state(gchan->caChid) != cs_conn) return false;
+    auto pw = std::make_shared<GateChannel::PropWatch>();
+    pw->gchan = gchan;
+    short ctrl_type = (short)(ca_field_type(gchan->caChid) + 28); // DBR_CTRL_STRING(28) + native
+    CaContextGuard guard(gchan->caCtx);
+    bool made = GATE_CA(F_PROP_SUBSCRIBE, ca_create_subscription(ctrl_type, 1, gchan->caChid,
+                        DBE_PROPERTY, ca_prop_cb, pw.get(), &pw->caEvid)) == ECA_NORMAL;
+    if (made) {
+        gchan->propWatch = pw;
+    } else {
+        // No metadata will come for now: don't make claims wait for it. The sweep retries.
+        gchan->subscribeFailed = true;
+        std::lock_guard<std::mutex> lock(gchan->readyMutex);
+        gchan->metaReady = true;
+        gchan->update_ready_locked();
+    }
+    ca_flush_io();
+    return made;
+}
+
 // Brings a channel's upstream subscriptions up to its current state: once connected, every
-// MaskSub gets its upstream subscription, and while the channel is claimed (downstreamRefs >
-// 0) the data subscription and property watcher exist, so a plain get has cached data even
-// with no downstream monitor. Called on claim and on (re)connect; the opposite direction is
+// MaskSub gets its upstream subscription; the data subscription and property watcher exist
+// while needs_data(), and the watcher also while a monitor uses the channel. Called on claim,
+// on (re)connect, on a get mode change and by the retry; the opposite direction is
 // sweep_idle_subscriptions()'s job. Caller holds gchan->maskMutex.
 static void ensure_subscriptions_locked(GateChannel* gchan) {
     if (ca_state(gchan->caChid) != cs_conn) return;
-    if (gchan->downstreamRefs.load() > 0) {
-        // The watcher first: the channel is only ready once both have delivered (see
-        // GateChannel::ready), and the IOC sends the first events in subscription order.
-        if (!gchan->propWatch) {
-            auto pw = std::make_shared<GateChannel::PropWatch>();
-            pw->gchan = gchan;
-            short ctrl_type = (short)(ca_field_type(gchan->caChid) + 28); // DBR_CTRL_STRING(28) + native
-            CaContextGuard guard(gchan->caCtx);
-            if (GATE_CA(F_PROP_SUBSCRIBE, ca_create_subscription(ctrl_type, 1, gchan->caChid, DBE_PROPERTY,
-                                                                 ca_prop_cb, pw.get(), &pw->caEvid)) == ECA_NORMAL) {
-                gchan->propWatch = pw;
-            } else {
-                // No metadata will come for now: don't make claims wait for it. The sweep
-                // retries.
-                gchan->subscribeFailed = true;
-                std::lock_guard<std::mutex> lock(gchan->readyMutex);
-                gchan->metaReady = true;
-                gchan->update_ready_locked();
-            }
-            ca_flush_io();
-        }
-        get_or_create_mask_sub_locked(gchan, GATE_DATA_MASK);
-    }
+    bool data = needs_data(gchan);
+    // The watcher first: the channel is only ready once both have delivered (see
+    // GateChannel::ready).
+    if (data || (gchan->downstreamRefs.load() > 0 && has_monitors_locked(gchan)))
+        ensure_watcher_locked(gchan);
+    if (data) get_or_create_mask_sub_locked(gchan, GATE_DATA_MASK);
     for (auto& kv : gchan->maskSubs) subscribe_mask_sub_locked(gchan, kv.second.get());
 }
 
@@ -1558,7 +1596,7 @@ static void sweep_idle_subscriptions() {
             // Checked under maskMutex: gate_channel_claim() increments it before taking
             // maskMutex to recreate the subscriptions, so a claim racing this sweep either
             // keeps the data subscription here or recreates it right after.
-            bool claimed = gchan->downstreamRefs.load() > 0;
+            bool needsData = needs_data(gchan.get());
             for (auto it = gchan->maskSubs.begin(); it != gchan->maskSubs.end(); ) {
                 auto msub = it->second;
                 bool idle;
@@ -1566,7 +1604,7 @@ static void sweep_idle_subscriptions() {
                     std::lock_guard<std::mutex> l(msub->mtx);
                     idle = msub->userSubs.empty();
                 }
-                if (msub->mask == GATE_DATA_MASK && !msub->stsack) idle = idle && !claimed;
+                if (msub->mask == GATE_DATA_MASK && !msub->stsack) idle = idle && !needsData;
                 if (!idle) {
                     msub->idle = false;
                     ++it;
@@ -1581,14 +1619,22 @@ static void sweep_idle_subscriptions() {
                     continue;
                 }
                 if (msub->mask == GATE_DATA_MASK && !msub->stsack) {
-                    propWatch.swap(gchan->propWatch);
                     std::lock_guard<std::mutex> l(gchan->readyMutex);
                     msub->released = true;
-                    if (propWatch) propWatch->released = true;
-                    gchan->ready = gchan->dataReady = gchan->metaReady = false;
+                    gchan->ready = gchan->dataReady = false;
                 }
                 dropped.push_back(msub);
                 it = gchan->maskSubs.erase(it);
+            }
+            // The property watcher goes with the last subscription it serves (they had their
+            // unsubscribe delay), unless the cache still needs it.
+            bool served = needsData;
+            for (auto& kv : gchan->maskSubs) served = served || !kv.second->stsack;
+            if (gchan->propWatch && !served) {
+                propWatch.swap(gchan->propWatch);
+                std::lock_guard<std::mutex> l(gchan->readyMutex);
+                propWatch->released = true;
+                gchan->ready = gchan->metaReady = false;
             }
         }
         if (dropped.empty() && !propWatch) continue;
@@ -1876,6 +1922,7 @@ static GateView* get_view_locked(GateServer* srv, const std::string& name,
 static GateView* claim_view_locked(GateServer* srv, const std::string& name,
                                    const std::shared_ptr<GateChannel>& chan, const RouteMatch& m) {
     GateView* view = get_view_locked(srv, name, chan, m);
+    if (view->claims == 0) view->cacheCounted = srv->getCache.load();
     chan->pendingClaims++;
     chan->idleSince = std::chrono::steady_clock::now();
     return view;
@@ -2039,9 +2086,9 @@ void gate_wait_channel_ready(void* handle) {
     std::unique_lock<std::mutex> lock(gchan->readyMutex);
     // 10s to match this test suite's own standard wait budget (cond.wait(timeout=10.0)),
     // rather than a shorter, arbitrary value that starts timing out under real system load.
+    // Without needs_data() (a server forwarding gets, nothing to cache), only the connection.
     gchan->readyCv.wait_for(lock, std::chrono::seconds(10), [&]{
-        return gchan->ready ||
-               (gchan->downstreamRefs.load() == 0 && ca_state(gchan->caChid) == cs_conn);
+        return gchan->ready || (!needs_data(gchan) && ca_state(gchan->caChid) == cs_conn);
     });
 }
 
@@ -2075,10 +2122,14 @@ long gate_native_count(void* handle) {
 // aren't claim-counted (they're never removed and don't drive their own "active" state).
 void gate_delete_channel(void* channel) {
     if (is_stat_handle(channel)) return;
-    GateChannel* gchan = ((GateView*)channel)->chan.get();
-    if (gchan->downstreamRefs.fetch_sub(1) == 1) {
+    GateView* view = (GateView*)channel;
+    GateChannel* gchan = view->chan.get();
+    {
         std::lock_guard<std::mutex> lock(channelsMutex);
-        gchan->idleSince = std::chrono::steady_clock::now(); // for g_inactiveTimeout
+        view->claims--;
+        if (view->cacheCounted) gchan->cacheRefs.fetch_sub(1);
+        if (gchan->downstreamRefs.fetch_sub(1) == 1)
+            gchan->idleSince = std::chrono::steady_clock::now(); // for g_inactiveTimeout
     }
     notify_stats_changed();
 }
@@ -2099,12 +2150,15 @@ int gate_handle_on_upstream(void* handle, void* upstream) {
 // don't exist (yet, or any more -- see sweep_idle_subscriptions()). A no-op for statistics PVs.
 void gate_channel_claim(void* handle) {
     if (is_stat_handle(handle)) return;
-    GateChannel* gchan = ((GateView*)handle)->chan.get();
-    // Before taking maskMutex -- see sweep_idle_subscriptions().
-    gchan->downstreamRefs.fetch_add(1);
+    GateView* view = (GateView*)handle;
+    GateChannel* gchan = view->chan.get();
     {
-        // Counted now: the view is safe from the sweep without the pending claim.
+        // Counted now: the view is safe from the sweep without the pending claim. Before
+        // taking maskMutex -- see sweep_idle_subscriptions().
         std::lock_guard<std::mutex> lock(channelsMutex);
+        gchan->downstreamRefs.fetch_add(1);
+        if (view->claims++ == 0) view->cacheCounted = view->server->getCache.load();
+        if (view->cacheCounted) gchan->cacheRefs.fetch_add(1);
         gchan->pendingClaims--;
     }
     {
@@ -2556,6 +2610,22 @@ void* gate_add_event(void* channel, gate_event_callback* cb, void* user_arg, voi
     // The initial value is queued under msub->mtx too, as ca_event_cb() queues its events:
     // queued after releasing it, a newer event could get into the client's queue first, and
     // the client would keep the older value until the next change.
+    //
+    // A channel claimed only through servers forwarding gets has no property watcher until its
+    // first monitor: made here, before the monitor's own subscription, and waited for, so that
+    // the monitor's first event (from the IOC's event task, in no fixed order with the
+    // watcher's) already has units, limits, precision and enum strings.
+    if (dbr_type != DBR_STSACK_STRING) {
+        bool made;
+        {
+            std::lock_guard<std::mutex> lock(gchan->maskMutex);
+            made = ensure_watcher_locked(gchan);
+        }
+        if (made) {
+            std::unique_lock<std::mutex> lock(gchan->readyMutex);
+            gchan->readyCv.wait_for(lock, std::chrono::seconds(10), [&]{ return gchan->metaReady; });
+        }
+    }
     std::unique_lock<std::mutex> maskLock(gchan->maskMutex);
     // A DBR_STSACK_STRING monitor needs that type from the IOC: its own subscription.
     auto msub = get_or_create_mask_sub_locked(gchan, select, dbr_type == DBR_STSACK_STRING);
@@ -3050,7 +3120,29 @@ void gate_set_get_mode_cmd(const char* server, const char* mode, double holdoff)
     } else if (holdoff < 0) {
         errlogPrintf("gateSetGetMode: holdoff can't be negative\n");
     } else {
-        srv->getCache = (m == "cache");
+        // Existing claims through the server follow: their channels gain or lose the need for
+        // the data subscription (gained now, lost through the sweep).
+        std::vector<std::shared_ptr<GateChannel>> gained;
+        {
+            std::lock_guard<std::mutex> lock(channelsMutex);
+            bool cache = (m == "cache");
+            srv->getCache = cache;
+            for (auto& kv : views) {
+                GateView* v = kv.second.get();
+                if (v->server != srv || v->cacheCounted == cache) continue;
+                v->cacheCounted = cache;
+                if (cache) {
+                    v->chan->cacheRefs.fetch_add(v->claims);
+                    if (v->claims) gained.push_back(v->chan);
+                } else {
+                    v->chan->cacheRefs.fetch_sub(v->claims);
+                }
+            }
+        }
+        for (auto& gchan : gained) {
+            std::lock_guard<std::mutex> lock(gchan->maskMutex);
+            ensure_subscriptions_locked(gchan.get());
+        }
         srv->getHoldoff = holdoff;
         errlogPrintf("gateSetGetMode: server '%s' answers gets %s\n", server,
                      m == "cache" ? "from its cache" : "from the IOCs");
@@ -3449,6 +3541,7 @@ static void gate_load_put_log_cmd(const char* label, PutLogSink& sink, const cha
         }
     }
     sink.config = (config >= caPutLogNone && config <= caPutLogAllNoFilter) ? config : caPutLogAll;
+    g_putLogActive = true; // claims from now on keep the data subscription, for the old values
     std::call_once(g_trapWriteListenerOnce, []{
         g_trapWriteListenerId = asTrapWriteRegisterListener(gate_trap_write_cb);
     });
@@ -3497,6 +3590,7 @@ void gate_load_put_log_file_cmd(const char* filename) {
         oldFp = g_fileSink.fp;
         g_fileSink.fp = fp;
         g_fileSink.enabled = true;
+        g_putLogActive = true; // claims from now on keep the data subscription
     }
     if (oldFp) fclose(oldFp);
 

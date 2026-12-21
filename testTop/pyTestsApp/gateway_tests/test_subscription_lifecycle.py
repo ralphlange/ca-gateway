@@ -7,6 +7,10 @@ Upstream subscriptions follow downstream demand:
   dead timeout (gateSetDeadTimeout);
 - a downstream monitor with the common DBE_VALUE|DBE_ALARM mask shares the gateway's own data
   subscription instead of adding a second one with the same payload;
+- a claim subscribes to the gateway's data subscription only through a server answering gets
+  from its cache ("getcache"); through one forwarding gets (the default), only a monitor
+  subscribes, and its first update already has the metadata; gateSetGetMode moves existing
+  claims over;
 - once no downstream client uses a channel any more, its upstream subscriptions are
   cancelled after the unsubscribe delay (gateSetUnsubscribeDelay), and claiming it again
   brings fresh data.
@@ -15,8 +19,10 @@ Upstream activity is observed through the gateway's gwtest:upstreamEventRate sta
 (refreshed every 2 s), against a record that updates at 10 Hz.
 """
 
+import contextlib
 import socket
 import struct
+import tempfile
 import time
 
 import pytest
@@ -29,6 +35,7 @@ record(calc, "ioc:fast:cnt") {
   field(SCAN, ".1 second")
   field(CALC, "A+1")
   field(INPA, "ioc:fast:cnt")
+  field(EGU, "cnt")
 }
 """
 FAST_RATE = 10.0  # Hz
@@ -173,20 +180,29 @@ def test_value_alarm_monitor_shares_data_subscription():
         ca.clear_channel(chid)
 
 
-def test_unused_subscriptions_are_cancelled_and_restored():
+GET_MODES = {"getcache": "gateSetGetMode gw cache 0", "forwarded": "gateSetGetMode gw upstream 0"}
+
+
+@pytest.mark.parametrize("mode", GET_MODES)
+def test_unused_subscriptions_are_cancelled_and_restored(mode: str):
     received = []
 
     def on_change(value=None, **kws):
         received.append(value)
 
-    with lifecycle_env("gateSetUnsubscribeDelay 1"):
+    getcache = mode == "getcache"
+    with lifecycle_env("gateSetUnsubscribeDelay 1", GET_MODES[mode]):
         chid = ca.create_channel("gateway:fast:cnt")
         assert ca.connect_channel(chid, timeout=5.0)
-        # DBE_VALUE alone: a second upstream subscription besides the data subscription,
-        # which must be cancelled too.
+        # DBE_VALUE alone: an upstream subscription of its own, which must be cancelled too;
+        # with getcache, besides the data subscription.
         sub = ca.create_subscription(chid, mask=dbr.DBE_VALUE, callback=on_change)
-        rate = wait_for_rate(lambda r: r > 1.5 * FAST_RATE, timeout=10.0)
-        assert rate > 1.5 * FAST_RATE
+        if getcache:
+            rate = wait_for_rate(lambda r: r > 1.5 * FAST_RATE, timeout=10.0)
+            assert rate > 1.5 * FAST_RATE
+        else:
+            time.sleep(RATE_SETTLE)
+            assert 0.5 * FAST_RATE < upstream_event_rate() < 1.5 * FAST_RATE
         ca.clear_subscription(sub[2])
         ca.clear_channel(chid)
 
@@ -197,12 +213,73 @@ def test_unused_subscriptions_are_cancelled_and_restored():
         assert stats.inactive == 1
         last_seen = max(received)
 
-        # Claiming it again: fresh data, and the updates flow again.
+        # Claiming it again: fresh data, and with getcache the updates flow again.
         time.sleep(0.5)
         chid = ca.create_channel("gateway:fast:cnt")
         assert ca.connect_channel(chid, timeout=5.0)
         value = ca.get(chid, timeout=5.0)
         assert value is not None and value > last_seen
+        if getcache:
+            rate = wait_for_rate(lambda r: r > 0.5 * FAST_RATE, timeout=10.0)
+            assert rate > 0.5 * FAST_RATE
+        else:
+            time.sleep(RATE_SETTLE)
+            assert upstream_event_rate() == pytest.approx(0.0, abs=0.5)
+        ca.clear_channel(chid)
+
+
+def test_forwarding_claim_subscribes_on_monitor():
+    """Through a server forwarding gets, a claim subscribes to nothing; the first monitor does."""
+    with lifecycle_env(GET_MODES["forwarded"]):
+        chid = ca.create_channel("gateway:fast:cnt")
+        assert ca.connect_channel(chid, timeout=5.0)
+        first = ca.get(chid, timeout=5.0)
+        time.sleep(RATE_SETTLE)
+        assert upstream_event_rate() == pytest.approx(0.0, abs=0.5)
+        assert ca.get(chid, timeout=5.0) > first  # forwarded: the IOC's current value
+        updates = []
+        # Keep pyepics' callback reference alive while subscribed.
+        sub = ca.create_subscription(chid, mask=dbr.DBE_VALUE | dbr.DBE_ALARM, use_ctrl=True,
+                                     callback=lambda **kw: updates.append(kw.get("units")))
         rate = wait_for_rate(lambda r: r > 0.5 * FAST_RATE, timeout=10.0)
-        assert rate > 0.5 * FAST_RATE
+        assert 0.5 * FAST_RATE < rate < 1.5 * FAST_RATE
+        # The property watcher made for the monitor comes first: the first update has units.
+        assert updates and updates[0] == "cnt"
+        ca.clear_subscription(sub[2])
+
+
+@contextlib.contextmanager
+def gateway_with_stdin(*commands: str):
+    with tempfile.NamedTemporaryFile(mode="wt", suffix=".db") as db:
+        db.write(FAST_DB)
+        db.flush()
+        with (
+            conftest.run_ioc(db_file=db.name),
+            conftest.run_gateway(extra_commands=list(commands)) as gateway,
+            conftest.gateway_channel_access_env(),
+        ):
+            yield gateway
+
+
+def send(gateway, line: str):
+    gateway.stdin.write((line + "\n").encode())
+    gateway.stdin.flush()
+
+
+def test_get_mode_change_moves_claims():
+    with gateway_with_stdin("gateSetUnsubscribeDelay 1", GET_MODES["forwarded"]) as gateway:
+        chid = ca.create_channel("gateway:fast:cnt")
+        assert ca.connect_channel(chid, timeout=5.0)
+        time.sleep(RATE_SETTLE)
+        assert upstream_event_rate() == pytest.approx(0.0, abs=0.5)
+        # To the cache: the existing claim gets the data subscription.
+        send(gateway, GET_MODES["getcache"])
+        rate = wait_for_rate(lambda r: r > 0.5 * FAST_RATE, timeout=10.0)
+        assert 0.5 * FAST_RATE < rate < 1.5 * FAST_RATE
+        assert ca.get(chid, timeout=5.0) is not None  # from the cache
+        assert ca.get_ctrlvars(chid, timeout=5.0)["units"] == "cnt"
+        # Back to forwarding: cancelled after the unsubscribe delay.
+        send(gateway, GET_MODES["forwarded"])
+        rate = wait_for_rate(lambda r: r < 0.5, timeout=15.0)
+        assert rate == pytest.approx(0.0, abs=0.5)
         ca.clear_channel(chid)
