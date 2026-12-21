@@ -23,6 +23,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import textwrap
 import threading
@@ -226,6 +227,56 @@ def run_ioc(
         startup_time=startup_time,
     ) as proc:
         yield proc
+
+
+class ScriptedIoc:
+    """A running `scripted_ioc` process: send it commands with `command()`."""
+
+    def __init__(self, proc: subprocess.Popen):
+        self.proc = proc
+
+    def command(self, line: str, timeout: float = 10.0):
+        """Sends one command and waits until it's in effect."""
+        mark = len(self.proc.output)
+        self.proc.stdin.write((line + "\n").encode())
+        self.proc.stdin.flush()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for out in self.proc.output[mark:]:
+                if out.startswith(b"scripted-ioc: ok " + line.encode()):
+                    return
+                if out.startswith(b"scripted-ioc: error " + line.encode()):
+                    raise RuntimeError(out.decode(errors="replace"))
+            time.sleep(0.02)
+        raise TimeoutError(f"scripted IOC didn't confirm {line!r}")
+
+
+@contextlib.contextmanager
+def run_scripted_ioc(
+    *pvnames: str,
+    ioc_port: int = config.default_ioc_port,
+    verbose: bool = config.verbose,
+) -> Generator[ScriptedIoc, None, None]:
+    """
+    Starts a scriptable upstream IOC (``scripted_ioc.py``, a caproto server) serving the
+    double PVs ``pvnames`` on 127.0.0.1 and ``ioc_port``. Its answers can be made to fail, be
+    delayed or withheld -- see the module's docstring for its commands.
+    """
+    env = dict(os.environ)
+    env["EPICS_CA_SERVER_PORT"] = str(ioc_port)
+    env["EPICS_CA_AUTO_ADDR_LIST"] = "NO"
+    env["EPICS_CA_ADDR_LIST"] = "127.0.0.1"
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripted_ioc.py")
+    with run_process(
+        [sys.executable, "-u", script, *pvnames],
+        env,
+        verbose=verbose,
+        interactive=True,
+        wait_for=b"scripted-ioc: ready",
+        startup_time=10.0,
+        must_survive=True,
+    ) as proc:
+        yield ScriptedIoc(proc)
 
 
 @contextlib.contextmanager
