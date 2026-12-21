@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
+#include <limits.h>
 #include "gate_compat.h"
 #include "gate_db_interface.h"
 /* For rsrvCurrentClient / struct client -- see gate_current_client_addrs() below. This is
@@ -263,6 +264,10 @@ dbEventSubscription db_add_event(dbEventCtx ctx, struct dbChannel *chan, EVENTFU
      * dbch assuming it's really the `chan` member embedded in a dbChannelGate. */
     /* rsrv's user_arg is the subscription's struct event_ext, which has the requested type. */
     int dbrType = user_arg ? (int)((struct event_ext *)user_arg)->msg.m_dataType : -1;
+    /* As Base's db_add_event(): a mask that can't trigger anything is refused, and rsrv then
+     * sends ECA_ALLOCMEM and closes the circuit, as an IOC does. (libca would refuse an empty
+     * mask upstream anyway.) */
+    if (select == 0 || select > UCHAR_MAX) return NULL;
     return (dbEventSubscription)gate_add_event(gchan->gateHandle, (gate_event_callback*)user_sub,
                                                user_arg, chan, select, gctx ? gctx->queue : NULL,
                                                dbrType);
