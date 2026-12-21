@@ -355,6 +355,9 @@ struct GateChannel {
         bool released = false; // guarded by gchan->readyMutex
     };
     std::shared_ptr<PropWatch> propWatch;
+    // An upstream subscription (a MaskSub's, or the property watcher) couldn't be created: the
+    // sweep thread retries, see retry_failed_subscriptions().
+    std::atomic<bool> subscribeFailed{false};
     // Guards maskSubs and propWatch. Never call ca_clear_subscription() while holding it: that
     // waits for this context's callbacks to finish, and ca_conn_cb() takes this mutex.
     std::mutex maskMutex;
@@ -1260,8 +1263,10 @@ static void subscribe_mask_sub_locked(GateChannel* gchan, GateChannel::MaskSub* 
     // downstream that reads it.
     CaContextGuard guard(gchan->caCtx);
     if (GATE_CA(F_SUBSCRIBE, ca_create_subscription(time_type, 0, gchan->caChid, msub->mask, ca_event_cb,
-                                                    msub, &msub->caEvid)) != ECA_NORMAL)
+                                                    msub, &msub->caEvid)) != ECA_NORMAL) {
         msub->caEvid = NULL;
+        gchan->subscribeFailed = true;
+    }
     ca_flush_io();
 }
 
@@ -1301,7 +1306,9 @@ static void ensure_subscriptions_locked(GateChannel* gchan) {
                                                                  ca_prop_cb, pw.get(), &pw->caEvid)) == ECA_NORMAL) {
                 gchan->propWatch = pw;
             } else {
-                // No metadata will come: don't make claims wait for it.
+                // No metadata will come for now: don't make claims wait for it. The sweep
+                // retries.
+                gchan->subscribeFailed = true;
                 std::lock_guard<std::mutex> lock(gchan->readyMutex);
                 gchan->metaReady = true;
                 gchan->update_ready_locked();
@@ -1595,11 +1602,31 @@ static void sweep_idle_subscriptions() {
     }
 }
 
+// Retries the upstream subscriptions that couldn't be created (libca refused the request),
+// about once a second: a downstream monitor's, or a claimed channel's data subscription or
+// property watcher. Otherwise a monitor would get no updates, and claims would wait in vain,
+// until the channel reconnected or was claimed again. A subscription the IOC answers with an
+// error status isn't one of them: it exists, and an IOC goes on sending its updates.
+static void retry_failed_subscriptions() {
+    std::vector<std::shared_ptr<GateChannel>> failed;
+    {
+        std::lock_guard<std::mutex> lock(channelsMutex);
+        for (auto& kv : channels)
+            if (kv.second->subscribeFailed.exchange(false)) failed.push_back(kv.second);
+    }
+    for (auto& gchan : failed) {
+        // Not connected: ca_conn_cb() subscribes on the connect.
+        std::lock_guard<std::mutex> lock(gchan->maskMutex);
+        ensure_subscriptions_locked(gchan.get());
+    }
+}
+
 static void sweep_thread(void*) {
     for (;;) {
         epicsEventWaitWithTimeout(g_sweepWake, 1.0);
         if (g_shuttingDown) break;
         sweep_idle_subscriptions();
+        retry_failed_subscriptions();
     }
     epicsEventSignal(g_sweepDone);
 }

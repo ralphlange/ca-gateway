@@ -3,10 +3,10 @@ libca requests that fail to be sent, made to happen by `gateInjectFault <site> <
 gateway built with -DGATE_FAULT_INJECT (CI's coverage and ASan jobs; skipped otherwise): the
 error paths no IOC can reach. Upstream is the scripted IOC (`scripted_ioc.py`).
 
-- subscribe: the data subscription isn't made (twice: the claim retries once at once), the
-  claim waits for data in vain; the next claim makes it.
+- subscribe: a data subscription isn't made -- the gateway's own (the claim waits for data in
+  vain) or a client's monitor's (it gets no updates); the sweep retries about once a second.
 - prop-subscribe: the property watcher isn't made, so claims don't wait for metadata (there
-  is none); the next claim makes it.
+  is none); the sweep retries it.
 - meta-get: the metadata refresh after a DBE_PROPERTY event can't be sent; the event is
   delivered anyway.
 - get / put / put-callback: the client gets a failure; the next request works.
@@ -85,37 +85,66 @@ def test_unknown_site():
         wait_for_output(gateway, r"'get' fails never", mark)
 
 
-def test_data_subscription_made_by_next_claim():
+def wait_until(condition, what: str, timeout: float = 5.0):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, what
+        time.sleep(0.1)
+
+
+def test_data_subscription_retried():
     with faults_env(True) as (ioc, gateway):
+        inject(gateway, "subscribe", -1)
+        chid, took = connect("sc:a")
+        assert took >= CLAIM_WAIT - 1.0  # waited for data in vain
+        assert get_fails(chid)  # nothing cached
+        ioc.command("put sc:a 3")
+        inject(gateway, "subscribe", 0)
+        # The sweep retries about once a second.
+        wait_until(lambda: not get_fails(chid), "the data subscription wasn't retried")
+        assert ca.get(chid, timeout=5.0) == 3.0
+
+
+def test_claim_gets_retried_data_subscription():
+    """A claim waiting for data gets it from the retry, not only after its 10 s."""
+    with faults_env(True) as (_, gateway):
         # Twice: a claim creates the data subscription, then (re)subscribes every one that has
         # no upstream subscription yet, which retries a single failure at once.
         inject(gateway, "subscribe", 2)
         chid, took = connect("sc:a")
-        assert took >= CLAIM_WAIT - 1.0  # waited for data in vain
-        assert get_fails(chid)  # nothing cached
-        with RawCaClient() as other:
-            other.create_channel("sc:a")  # claims again: subscribes
-            ioc.command("put sc:a 3")
-            deadline = time.monotonic() + 5.0
-            while get_fails(chid):
-                assert time.monotonic() < deadline, "the next claim didn't subscribe"
-                time.sleep(0.1)
-            assert ca.get(chid, timeout=5.0) == 3.0
+        assert took < CLAIM_WAIT / 2
+        assert ca.get(chid, timeout=5.0) == 0.0
 
 
-def test_property_watcher_made_by_next_claim():
+def test_property_watcher_retried():
     with faults_env(True) as (_, gateway):
-        inject(gateway, "prop-subscribe")
+        inject(gateway, "prop-subscribe", -1)
         chid, took = connect("sc:b")
         assert took < CLAIM_WAIT / 2  # no metadata to wait for
         assert ca.get(chid, timeout=5.0) == 0.0
         assert ca.get_ctrlvars(chid, timeout=5.0)["units"] == ""  # none cached
-        with RawCaClient() as other:
-            other.create_channel("sc:b")  # claims again: makes the watcher
-            deadline = time.monotonic() + 5.0
-            while ca.get_ctrlvars(chid, timeout=5.0)["units"] != "mm":
-                assert time.monotonic() < deadline, "the next claim didn't make the watcher"
-                time.sleep(0.1)
+        inject(gateway, "prop-subscribe", 0)
+        wait_until(lambda: ca.get_ctrlvars(chid, timeout=5.0)["units"] == "mm",
+                   "the property watcher wasn't retried")
+
+
+def test_monitor_subscription_retried():
+    """A client's monitor (a mask of its own: its own upstream subscription) gets its updates."""
+    with faults_env(False) as (ioc, gateway):
+        chid, _ = connect("sc:a")
+        inject(gateway, "subscribe", -1)
+        values = []
+        # Keep pyepics' callback reference alive while subscribed.
+        subscription = ca.create_subscription(chid, mask=ca.dbr.DBE_VALUE,
+                                              callback=lambda **kw: values.append(kw["value"]))
+        ioc.command("put sc:a 1")
+        time.sleep(1.5)
+        assert values == []  # no upstream subscription, no updates
+        inject(gateway, "subscribe", 0)
+        wait_until(lambda: values == [1.0], "the monitor's subscription wasn't retried")
+        ioc.command("put sc:a 2")
+        wait_until(lambda: values == [1.0, 2.0], "no update after the retry")
+        ca.clear_subscription(subscription[2])
 
 
 def test_property_event_delivered_without_refresh():
