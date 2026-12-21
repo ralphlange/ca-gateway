@@ -88,6 +88,9 @@ def run_process(
     stdout = None
     event = threading.Event()
     assert proc.stdin is not None
+    # Every output line so far, as it arrives: for tests that check a command's answer
+    # (see wait_for_output()).
+    proc.output = []
 
     def read_stdout():
         """Read standard output in a background thread."""
@@ -101,6 +104,7 @@ def run_process(
             line = proc.stdout.readline()
             if not line:
                 break
+            proc.output.append(line)
 
             if event.is_set():
                 startup_lines.append(line)

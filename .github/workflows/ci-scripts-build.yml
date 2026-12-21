@@ -243,7 +243,10 @@ jobs:
     - name: Coverage report
       run: |
         mkdir -p coverage
+        # Branch coverage without the exception-handling branches GCC adds to every call that
+        # may throw (lock_guard, make_shared, std::string...), which no test ever takes.
         gcovr --root . --filter 'src/' --txt-summary \
+          --exclude-throw-branches --exclude-unreachable-branches \
           --gcov-ignore-parse-errors negative_hits.warn_once_per_file \
           --markdown coverage/coverage.md \
           --html-details coverage/index.html \
