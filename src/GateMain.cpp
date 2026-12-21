@@ -169,6 +169,14 @@ static const iocshFuncDef gmDef = GATE_IOCSH_FUNCDEF("gateSetGetMode", 3, gmAs,
     "How a server answers gets: \"upstream\" (default; at most one per PV and holdoff seconds) or \"cache\"");
 static void gmCall(const iocshArgBuf *a) { gate_set_get_mode_cmd(a[0].sval, a[1].sval, a[2].dval); }
 
+#ifdef GATE_FAULT_INJECT
+static const iocshArg ifA0 = { "site", iocshArgString }, ifA1 = { "count", iocshArgInt };
+static const iocshArg * const ifAs[] = { &ifA0, &ifA1 };
+static const iocshFuncDef ifDef = GATE_IOCSH_FUNCDEF("gateInjectFault", 2, ifAs,
+    "Test builds: make the next <count> libca requests at <site> fail (-1: all, 0: none)");
+static void ifCall(const iocshArgBuf *a) { gate_inject_fault_cmd(a[0].sval, a[1].ival); }
+#endif
+
 void gateIocRegister(void) {
     iocshRegister(&gmDef, gmCall);
     iocshRegister(&clDef, clCall);
@@ -193,6 +201,9 @@ void gateIocRegister(void) {
     iocshRegister(&itDef, itCall);
     iocshRegister(&xtDef, xtCall);
     iocshRegister(&riDef, riCall);
+#ifdef GATE_FAULT_INJECT
+    iocshRegister(&ifDef, ifCall);
+#endif
 }
 }
 

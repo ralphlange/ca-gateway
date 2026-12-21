@@ -78,11 +78,12 @@ jobs:
             set: "base-7.0"
             name: "B-7.0 Ub-26 clang-21"
 
-          # Gateway built with AddressSanitizer (dependencies uninstrumented)
+          # Gateway built with AddressSanitizer (dependencies uninstrumented), and with
+          # GATE_FAULT_INJECT for test_fault_injection.py's error paths
           - os: ubuntu-26.04
             cmp: gcc
             configuration: default
-            extra: "'CMD_CFLAGS=-fsanitize=address -fno-omit-frame-pointer' 'CMD_CXXFLAGS=-fsanitize=address -fno-omit-frame-pointer' CMD_LDFLAGS=-fsanitize=address"
+            extra: "CMD_CPPFLAGS=-DGATE_FAULT_INJECT 'CMD_CFLAGS=-fsanitize=address -fno-omit-frame-pointer' 'CMD_CXXFLAGS=-fsanitize=address -fno-omit-frame-pointer' CMD_LDFLAGS=-fsanitize=address"
             asan_options: "detect_leaks=0"
             set: "base-7.0"
             name: "B-7.0 Ub-26 gcc-15 ASan"
@@ -197,6 +198,7 @@ jobs:
   # answered from the cache (GATEWAY_GETCACHE, whose conversions are only used then) -- and
   # the coverage of src/ by both: a summary in the job summary, the full report as an artifact.
   # GATE_COVERAGE: the gateway writes the counters itself before std::_Exit().
+  # GATE_FAULT_INJECT: gateInjectFault, for test_fault_injection.py (skipped elsewhere).
   # -fprofile-update=atomic: the gateway runs the same code in many threads at once, which
   # corrupts gcov's default (non-atomic) counters (gcovr: "negative hits").
   coverage:
@@ -208,7 +210,7 @@ jobs:
     env:
       CMP: gcc
       BCFG: default
-      EXTRA: "CMD_CPPFLAGS=-DGATE_COVERAGE 'CMD_CFLAGS=--coverage -fprofile-update=atomic -O0' 'CMD_CXXFLAGS=--coverage -fprofile-update=atomic -O0' CMD_LDFLAGS=--coverage"
+      EXTRA: "'CMD_CPPFLAGS=-DGATE_COVERAGE -DGATE_FAULT_INJECT' 'CMD_CFLAGS=--coverage -fprofile-update=atomic -O0' 'CMD_CXXFLAGS=--coverage -fprofile-update=atomic -O0' CMD_LDFLAGS=--coverage"
       SET: base-7.0
       JUNIT_PREFIX: coverage_
     steps:

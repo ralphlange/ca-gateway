@@ -44,6 +44,37 @@
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
 
+// Fault injection, in test builds only (-DGATE_FAULT_INJECT: CI's coverage and ASan jobs):
+// gateInjectFault <site> <count> makes the next <count> libca requests at <site> fail
+// (-1: all of them, 0: none), as libca itself would when it can't send a request -- which no
+// IOC can make happen, so the error paths after these calls are tested this way. Elsewhere,
+// GATE_CA() is just the call.
+#ifdef GATE_FAULT_INJECT
+enum GateFaultSite { F_SUBSCRIBE, F_PROP_SUBSCRIBE, F_META_GET, F_GET, F_PUT, F_PUT_CALLBACK,
+                     F_COUNT };
+static const char* const g_faultNames[F_COUNT] = {
+    "subscribe",      // a data subscription (the Gateway's own, or for a downstream mask)
+    "prop-subscribe", // the property watcher
+    "meta-get",       // the metadata refresh after a DBE_PROPERTY event
+    "get",            // a forwarded get
+    "put",            // a plain put
+    "put-callback",   // a put with completion callback
+};
+static std::atomic<int> g_faults[F_COUNT];
+
+static bool gate_fault(GateFaultSite site) {
+    int n = g_faults[site].load();
+    while (n != 0) {
+        if (n < 0) return true;
+        if (g_faults[site].compare_exchange_weak(n, n - 1)) return true;
+    }
+    return false;
+}
+#define GATE_CA(site, call) (gate_fault(site) ? ECA_INTERNAL : (call))
+#else
+#define GATE_CA(site, call) (call)
+#endif
+
 struct GateData {
     int dbrType;
     long count;
@@ -1083,13 +1114,8 @@ struct MetaRefreshCtx {
     std::shared_ptr<GateData> data;
 };
 
-static void ca_meta_cb(struct event_handler_args args) {
-    std::unique_ptr<MetaRefreshCtx> ctx((MetaRefreshCtx*)args.usr);
-    if (args.status == ECA_NORMAL) {
-        int dbf = gate_dbr_to_dbf(args.type);
-        std::lock_guard<std::mutex> lock(ctx->gchan->metaMutex);
-        gate_format_extract_meta(dbf, args.dbr, &ctx->gchan->meta);
-    }
+// Delivers the event a metadata refresh held back, whether the refresh worked or not.
+static void deliver_after_refresh(MetaRefreshCtx* ctx) {
     if (ctx->msub && ctx->data) {
         std::lock_guard<std::mutex> lock(ctx->msub->mtx);
         size_t sz = ctx->data->data.size();
@@ -1106,13 +1132,26 @@ static void ca_meta_cb(struct event_handler_args args) {
     }
 }
 
+static void ca_meta_cb(struct event_handler_args args) {
+    std::unique_ptr<MetaRefreshCtx> ctx((MetaRefreshCtx*)args.usr);
+    if (args.status == ECA_NORMAL && args.dbr) {
+        int dbf = gate_dbr_to_dbf(args.type);
+        std::lock_guard<std::mutex> lock(ctx->gchan->metaMutex);
+        gate_format_extract_meta(dbf, args.dbr, &ctx->gchan->meta);
+    }
+    deliver_after_refresh(ctx.get());
+}
+
 static void refresh_static_meta(GateChannel* gchan, chid ch, std::shared_ptr<GateChannel::MaskSub> pending_msub, std::shared_ptr<GateData> pending_data) {
     short native = ca_field_type(ch);
     short ctrl_type = (short)(native + 28); // DBR_CTRL_STRING(28) + native basic type (0..6)
     auto* ctx = new MetaRefreshCtx{gchan, std::move(pending_msub), std::move(pending_data)};
     CaContextGuard guard(gchan->caCtx);
-    if (ca_array_get_callback(ctrl_type, 1, ch, ca_meta_cb, ctx) != ECA_NORMAL) {
-        delete ctx;
+    if (GATE_CA(F_META_GET, ca_array_get_callback(ctrl_type, 1, ch, ca_meta_cb, ctx)) != ECA_NORMAL) {
+        // No refresh: the event is delivered with the metadata the gateway has. The property
+        // watcher's own event updates it anyway.
+        std::unique_ptr<MetaRefreshCtx> owned(ctx);
+        deliver_after_refresh(ctx);
         return;
     }
     ca_flush_io();
@@ -1220,7 +1259,8 @@ static void subscribe_mask_sub_locked(GateChannel* gchan, GateChannel::MaskSub* 
     // zeros), permanently masking the real, current count from everything
     // downstream that reads it.
     CaContextGuard guard(gchan->caCtx);
-    if (ca_create_subscription(time_type, 0, gchan->caChid, msub->mask, ca_event_cb, msub, &msub->caEvid) != ECA_NORMAL)
+    if (GATE_CA(F_SUBSCRIBE, ca_create_subscription(time_type, 0, gchan->caChid, msub->mask, ca_event_cb,
+                                                    msub, &msub->caEvid)) != ECA_NORMAL)
         msub->caEvid = NULL;
     ca_flush_io();
 }
@@ -1257,7 +1297,8 @@ static void ensure_subscriptions_locked(GateChannel* gchan) {
             pw->gchan = gchan;
             short ctrl_type = (short)(ca_field_type(gchan->caChid) + 28); // DBR_CTRL_STRING(28) + native
             CaContextGuard guard(gchan->caCtx);
-            if (ca_create_subscription(ctrl_type, 1, gchan->caChid, DBE_PROPERTY, ca_prop_cb, pw.get(), &pw->caEvid) == ECA_NORMAL) {
+            if (GATE_CA(F_PROP_SUBSCRIBE, ca_create_subscription(ctrl_type, 1, gchan->caChid, DBE_PROPERTY,
+                                                                 ca_prop_cb, pw.get(), &pw->caEvid)) == ECA_NORMAL) {
                 gchan->propWatch = pw;
             } else {
                 // No metadata will come: don't make claims wait for it.
@@ -2170,7 +2211,7 @@ int gate_put(void* channel, int src_type, const void* psrc, long no_elements) {
     if (g_readOnly.load()) return -1;       // "readOnly": true in the configuration
     GateChannel* gchan = ((GateView*)channel)->chan.get();
     CaContextGuard guard(gchan->caCtx);
-    int rc = ca_array_put(src_type, no_elements, gchan->caChid, psrc);
+    int rc = GATE_CA(F_PUT, ca_array_put(src_type, no_elements, gchan->caChid, psrc));
     ca_flush_io();
     // rsrv's write_action() reports ECA_PUTFAIL for a negative status only, and all ECA_*
     // codes are positive: e.g. ECA_DISCONNCHID or ECA_NOWTACCESS used to pass as success.
@@ -2230,7 +2271,8 @@ void gate_put_notify(void* channel, int src_type, const void* psrc, long no_elem
         std::lock_guard<std::mutex> lock(g_putNotifyMutex);
         g_putNotifyPending[user_arg] = ctx;
     }
-    int rc = ca_array_put_callback(src_type, no_elements, gchan->caChid, psrc, ca_put_notify_cb, ctx);
+    int rc = GATE_CA(F_PUT_CALLBACK, ca_array_put_callback(src_type, no_elements, gchan->caChid, psrc,
+                                                           ca_put_notify_cb, ctx));
     if (rc != ECA_NORMAL) {
         {
             std::lock_guard<std::mutex> lock(g_putNotifyMutex);
@@ -2345,7 +2387,7 @@ static void send_get(const std::shared_ptr<PendingGet>& pg) {
     if (gchan->caChid && ca_state(gchan->caChid) == cs_conn) {
         CaContextGuard guard(gchan->caCtx);
         auto* token = new std::shared_ptr<PendingGet>(pg);
-        rc = ca_array_get_callback(pg->type, pg->count, gchan->caChid, forwarded_get_cb, token);
+        rc = GATE_CA(F_GET, ca_array_get_callback(pg->type, pg->count, gchan->caChid, forwarded_get_cb, token));
         if (rc == ECA_NORMAL) ca_flush_io();
         else delete token;
     }
@@ -2599,6 +2641,24 @@ void gate_set_unsubscribe_delay_cmd(double seconds) {
     g_unsubscribeDelay.store(seconds);
     errlogPrintf("gateSetUnsubscribeDelay: idle upstream subscriptions are cancelled after %g s\n", seconds);
 }
+
+#ifdef GATE_FAULT_INJECT
+// gateInjectFault <site> <count>: see GATE_CA().
+void gate_inject_fault_cmd(const char* site, int count) {
+    for (int i = 0; i < F_COUNT; ++i) {
+        if (site && strcmp(site, g_faultNames[i]) == 0) {
+            g_faults[i].store(count);
+            errlogPrintf("gateInjectFault: '%s' fails %s\n", site,
+                         count < 0 ? "always" : count == 0 ? "never" :
+                         (std::to_string(count) + " time(s)").c_str());
+            return;
+        }
+    }
+    std::string sites;
+    for (int i = 0; i < F_COUNT; ++i) sites += std::string(i ? ", " : "") + g_faultNames[i];
+    errlogPrintf("gateInjectFault: unknown site '%s' (sites: %s)\n", site ? site : "", sites.c_str());
+}
+#endif
 
 // --- Upstream clients, downstream servers and their routes -------------------------------
 

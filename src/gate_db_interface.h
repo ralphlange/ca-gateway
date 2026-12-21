@@ -102,6 +102,10 @@ void gate_clear_routes_cmd(const char* server);
 // PV and `holdoff` seconds) or "cache".
 void gate_set_get_mode_cmd(const char* server, const char* mode, double holdoff);
 void gate_route_report_cmd(const char* server);
+#ifdef GATE_FAULT_INJECT
+// gateInjectFault (test builds only): the next `count` libca requests at `site` fail.
+void gate_inject_fault_cmd(const char* site, int count);
+#endif
 // gateAsTest: the route and access a client (user, peer) would get for a PV on a server.
 void gate_as_test_cmd(const char* server, const char* pv, const char* user, const char* peer,
                       const char* roles);
