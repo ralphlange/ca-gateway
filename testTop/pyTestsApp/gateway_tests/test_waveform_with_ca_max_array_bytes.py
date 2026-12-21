@@ -5,6 +5,7 @@ import time
 
 import pytest
 from epics import PV, caget, caput
+from epics.ca import ChannelAccessGetFailure
 
 from . import conftest
 
@@ -53,23 +54,29 @@ def test_gateway_does_not_crash_after_requesting_waveform_when_max_array_bytes_t
 
                 assert result == put_value
 
-                # Then try to get waveform through gateway
-                try:
-                    w = PV("gateway:bigpassivewaveform").get(
-                        count=3000,
-                        # CTRL type is required to trigger the bug
-                        with_ctrlvars=True,
-                    )
-                    time.sleep(0.1)
-                except TypeError as e:
-                    raise RuntimeError(
-                        "Gateway has crashed - " "exception from pyepics: %s", e
-                    )
-                except OSError as e:
-                    raise RuntimeError(
-                        "Gateway has crashed - " "exception from subprocess: %s", e
-                    )
-                else:
-                    waveform_from_gateway = w
-                    print(waveform_from_gateway)
-                    print("waveform_from_gateway")
+                # Then get the waveform through the gateway, and directly: the gateway must
+                # survive and answer as the IOC does. A Base 3.15 IOC refuses a CTRL array larger
+                # than its EPICS_CA_MAX_ARRAY_BYTES (ECA_TOLARGE); 7.0 sizes its buffers itself.
+                results = {}
+                for name in ("ioc:bigpassivewaveform", "gateway:bigpassivewaveform"):
+                    try:
+                        value = PV(name).get(
+                            count=3000,
+                            # CTRL type is required to trigger the bug
+                            with_ctrlvars=True,
+                        )
+                        results[name] = ("ok", None if value is None else len(value))
+                    except ChannelAccessGetFailure:
+                        results[name] = ("failed", None)
+                    except TypeError as e:
+                        raise RuntimeError(
+                            "Gateway has crashed - " "exception from pyepics: %s", e
+                        )
+                    except OSError as e:
+                        raise RuntimeError(
+                            "Gateway has crashed - " "exception from subprocess: %s", e
+                        )
+                print(results)
+                assert results["gateway:bigpassivewaveform"] == results["ioc:bigpassivewaveform"]
+                # And the gateway still serves.
+                assert caget("gateway:passive0") == put_value
