@@ -59,6 +59,11 @@ typedef void (gate_event_callback)(void* user_arg, void* channel, int eventsRema
 void* gate_add_event(void* channel, gate_event_callback* cb, void* user_arg, void* real_dbchan,
                       unsigned int select, void* queue, int dbr_type);
 void gate_cancel_event(void* event_id);
+// Whether the subscription gets updates (it does from the start).
+void gate_event_enable(void* event_id, int enable);
+// Queues the current value for the subscription, enabled or not. The first call does nothing:
+// rsrv makes it right after adding the event, and gate_add_event() has seen to that value.
+void gate_post_single_event(void* event_id);
 // How long an unused upstream subscription is kept before being cancelled (gateSetUnsubscribeDelay).
 void gate_set_unsubscribe_delay_cmd(double seconds);
 // How long an unclaimed upstream channel may stay unconnected before removal (gateSetDeadTimeout; 0 = never).

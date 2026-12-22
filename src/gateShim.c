@@ -188,7 +188,15 @@ int dbChannel_get_count(struct dbChannel *chan, int buffer_type, void *pbuffer, 
 
 int dbChannel_get(struct dbChannel *chan, int buffer_type, void *pbuffer, long no_elements, void *pfl) {
     long nRequest = no_elements;
-    return dbChannel_get_count(chan, buffer_type, pbuffer, &nRequest, pfl);
+    int status = dbChannel_get_count(chan, buffer_type, pbuffer, &nRequest, pfl);
+    /* As Base's: the caller sends all no_elements, so those there is no value for must be
+     * zeroed (the client got whatever was in the send buffer otherwise). */
+    if (status >= 0 && nRequest < no_elements) {
+        size_t valueSize = dbr_value_size[buffer_type];
+        size_t used = dbr_size[buffer_type] - valueSize + nRequest * valueSize;
+        memset((char *)pbuffer + used, 0, (no_elements - nRequest) * valueSize);
+    }
+    return status;
 }
 
 int dbChannel_put(struct dbChannel *chan, int src_type, const void *psrc, long no_elements) {
@@ -279,9 +287,11 @@ void db_close_events(dbEventCtx ctx) {
     if (gctx) gate_queue_destroy(gctx->queue);
     free(ctx);
 }
-void db_event_enable(dbEventSubscription sub) {}
-void db_event_disable(dbEventSubscription sub) {}
-void db_post_single_event(dbEventSubscription sub) {}
+/* rsrv calls these when a channel's read access changes (casAccessRightsCB()): the monitor is
+ * told at once (ECA_NORDACCESS, or the current value), and gets no updates without access. */
+void db_event_enable(dbEventSubscription sub) { gate_event_enable((void*)sub, 1); }
+void db_event_disable(dbEventSubscription sub) { gate_event_enable((void*)sub, 0); }
+void db_post_single_event(dbEventSubscription sub) { gate_post_single_event((void*)sub); }
 int db_post_extra_labor(dbEventCtx ctx) {
     struct GateEventCtx *gctx = (struct GateEventCtx *)ctx;
     if (!gctx) return 0;
@@ -293,9 +303,7 @@ int db_post_extra_labor(dbEventCtx ctx) {
 /*
  * dbEventCtx here is always the real per-client GateEventCtx* from db_init_events()
  * above, not a real event_user* -- the real dbEvent.c versions of these dereference a
- * different struct entirely and would crash. db_event_enable/disable and
- * db_post_single_event are safe no-ops since nothing in gate_add_event()'s delivery
- * path checks an enabled/disabled flag.
+ * different struct entirely and would crash.
  */
 int db_add_extra_labor_event(dbEventCtx ctx, EXTRALABORFUNC *func, void *arg) {
     struct GateEventCtx *gctx = (struct GateEventCtx *)ctx;

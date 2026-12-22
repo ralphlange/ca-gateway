@@ -4,6 +4,7 @@
 #include "GateQueue.h"
 #include "GateConfig.h"
 #include <string>
+#include <cmath>
 #include <map>
 #include <unordered_map>
 #include <vector>
@@ -325,6 +326,8 @@ struct GateChannel {
             // See GateClientQueue's comment. NULL only if rsrv somehow never started an event
             // context for the client, in which case delivery falls back to the old direct call.
             GateClientQueue* queue;
+            bool enabled; // gets updates: false while the client has no read access
+            bool fresh;   // until rsrv's first gate_post_single_event(), which does nothing
         };
         std::vector<UserSub*> userSubs;
         // Guards both lastData and userSubs together (not two separate mutexes): ca_event_cb()
@@ -510,6 +513,8 @@ struct GateStatEntry {
         void* dbchan;
         GateStatEntry* owner;
         GateClientQueue* queue; // subscribing client's delivery queue, as for MaskSub::UserSub
+        bool enabled; // as GateChannel::MaskSub::UserSub's, guarded by mtx
+        bool fresh;
     };
     std::vector<Sub*> subs;
     std::mutex mtx;
@@ -652,7 +657,8 @@ static void notify_stats_changed() {
         std::vector<GateStatEntry::Sub*> subsCopy;
         {
             std::lock_guard<std::mutex> lock(e->mtx);
-            subsCopy = e->subs;
+            for (auto* sub : e->subs)
+                if (sub->enabled) subsCopy.push_back(sub);
         }
         for (auto* sub : subsCopy)
             gate_deliver(sub->queue, sub, sub->cb, sub->user_arg, sub->dbchan, nullptr);
@@ -749,10 +755,11 @@ static long gate_putlog_max_array_size(short realDbf) {
 // e.g. from gate_dbr_to_dbf()) into `dst`, typed `dstRealDbf` (a *real*, per-version
 // dbFldTypes.h value -- see gate_compat.h) -- reusing Base's own dbGetConvertRoutine table,
 // exactly as GateFormat.cpp's gate_format_response() does for downstream responses. Returns
-// the number of elements actually converted (capped at dstMaxElems).
+// the number of elements actually converted (capped at dstMaxElems; none for an empty array).
 static long gate_convert_for_putlog(int srcCanonical, const void* srcRaw, long count,
                                      int dstRealDbf, void* dst, long dstMaxElems) {
-    long available = count > 0 ? count : 1;
+    if (count <= 0) return 0;
+    long available = count;
     long n = available > dstMaxElems ? dstMaxElems : available;
     GETCONVERTFUNC convert = dbGetConvertRoutine[gate_dbf_to_real_dbf(srcCanonical)][dstRealDbf];
     if (!convert) return 0;
@@ -766,13 +773,19 @@ static long gate_convert_for_putlog(int srcCanonical, const void* srcRaw, long c
     return n;
 }
 
-// Byte-for-byte equality of the first `count` elements of two same-typed VALUEs -- used for
-// the "on change" filter (caPutLogOnChange). The real caPutLogTask.c has its own per-type
-// val_equal(), but it's a private `static` function, not an exported symbol.
-static bool gate_putlog_values_equal(const VALUE& a, const VALUE& b, int canonical, long count) {
-    long n = count > 0 ? count : 1;
+// Equality of a put's old and new value -- used for the "on change" filter (caPutLogOnChange).
+// Arrays are equal if their lengths and all (logged) elements are, as in caPutLog's JSON logger
+// (CaPutJsonLogTask::compareValues(), which is private).
+static bool gate_putlog_values_equal(const LOGDATA& pld, int canonical) {
+    const VALUE& a = pld.old_value;
+    const VALUE& b = pld.new_value.value;
+    if (pld.is_array && pld.old_log_size != pld.new_log_size) return false;
+    long n = pld.is_array ? pld.new_log_size : 1;
     switch (canonical) {
-        case G_S_DBF_STRING: return strncmp(a.v_string, b.v_string, sizeof(a.v_string)) == 0;
+        case G_S_DBF_STRING:
+            for (long i = 0; i < n; ++i)
+                if (strncmp(a.a_string[i], b.a_string[i], MAX_STRING_SIZE) != 0) return false;
+            return true;
         case G_S_DBF_CHAR:   return memcmp(a.a_int8, b.a_int8, n * sizeof(epicsInt8)) == 0;
         case G_S_DBF_SHORT:  return memcmp(a.a_int16, b.a_int16, n * sizeof(epicsInt16)) == 0;
         case G_S_DBF_LONG:   return memcmp(a.a_int32, b.a_int32, n * sizeof(epicsInt32)) == 0;
@@ -791,13 +804,48 @@ static bool gate_putlog_values_equal(const VALUE& a, const VALUE& b, int canonic
 // gate_append_value()'s caller-supplied `quoteStrings`.
 enum class ValueStyle { Traditional, Json };
 
+// Appends `s` as a JSON string, quotes included.
+static void gate_append_json_string(std::string& out, const char* s) {
+    out += '"';
+    for (const char* p = s; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += *p;
+        } else if (c < 0x20) {
+            char buf[8];
+            snprintf(buf, sizeof(buf), "\\u%04x", c);
+            out += buf;
+        } else {
+            out += *p;
+        }
+    }
+    out += '"';
+}
+
+// Appends a floating point value. JSON has no NaN or infinity: strings, spelled as by
+// caPutLog's JSON logger.
+static void gate_append_double(std::string& out, double v, ValueStyle style) {
+    if (style == ValueStyle::Json && std::isnan(v)) {
+        out += "\"Nan\"";
+    } else if (style == ValueStyle::Json && std::isinf(v)) {
+        out += v > 0 ? "\"Infinity\"" : "\"-Infinity\"";
+    } else {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%g", v);
+        out += buf;
+    }
+}
+
 static void gate_append_scalar(std::string& out, const VALUE& v, int canonical, long idx,
                                 ValueStyle style, bool quoteStrings) {
     char buf[64];
     switch (canonical) {
         case G_S_DBF_STRING: {
             const char* s = v.a_string[idx];
-            if (style == ValueStyle::Json || quoteStrings) {
+            if (style == ValueStyle::Json) {
+                gate_append_json_string(out, s);
+            } else if (quoteStrings) {
                 out += '"';
                 for (const char* p = s; *p; ++p) {
                     if (*p == '"' || *p == '\\') out += '\\';
@@ -816,9 +864,9 @@ static void gate_append_scalar(std::string& out, const VALUE& v, int canonical, 
         case G_S_DBF_LONG:
             snprintf(buf, sizeof(buf), "%ld", (long)v.a_int32[idx]); out += buf; break;
         case G_S_DBF_FLOAT:
-            snprintf(buf, sizeof(buf), "%g", v.a_float[idx]); out += buf; break;
+            gate_append_double(out, v.a_float[idx], style); break;
         case G_S_DBF_DOUBLE:
-            snprintf(buf, sizeof(buf), "%g", v.a_double[idx]); out += buf; break;
+            gate_append_double(out, v.a_double[idx], style); break;
         case G_S_DBF_ENUM:
             snprintf(buf, sizeof(buf), "%u", (unsigned)v.a_uint16[idx]); out += buf; break;
         default:
@@ -833,10 +881,9 @@ static void gate_append_scalar(std::string& out, const VALUE& v, int canonical, 
 // gdd_to_log_string() branched on the gdd's dimension() rather than its current element count.
 static void gate_append_value(std::string& out, const VALUE& v, int canonical, long count,
                                bool asArray, ValueStyle style, bool quoteStrings = false) {
-    long n = count > 0 ? count : 1;
     if (asArray) {
         out += '[';
-        for (long i = 0; i < n; ++i) {
+        for (long i = 0; i < count; ++i) {
             if (i) out += ", ";
             gate_append_scalar(out, v, canonical, i, style, quoteStrings);
         }
@@ -860,13 +907,14 @@ static void gate_send_put_log(PutLogSink& sink, bool json, const LOGDATA& pld, i
         msg += datebuf;
         msg += "\",\"time\":\"";
         msg += timebuf;
-        msg += "\",\"host\":\"";
-        msg += pld.hostid;
-        msg += "\",\"user\":\"";
-        msg += pld.userid;
-        msg += "\",\"pv\":\"";
-        msg += pld.pv_name;
-        msg += "\",\"new\":";
+        // Host, user and PV name are the client's: escaped like string values.
+        msg += "\",\"host\":";
+        gate_append_json_string(msg, pld.hostid);
+        msg += ",\"user\":";
+        gate_append_json_string(msg, pld.userid);
+        msg += ",\"pv\":";
+        gate_append_json_string(msg, pld.pv_name);
+        msg += ",\"new\":";
         gate_append_value(msg, pld.new_value.value, canonical, pld.new_log_size, asArray, ValueStyle::Json);
         msg += ",\"old\":";
         gate_append_value(msg, pld.old_value, canonical, pld.old_log_size, asArray, ValueStyle::Json);
@@ -1022,7 +1070,8 @@ static void gate_trap_write_cb(asTrapWriteMessage* pmessage, int after) {
     pld->new_size = pld->new_log_size = (int)newCount;
     epicsTimeGetCurrent(&pld->new_value.time);
 
-    bool unchanged = gate_putlog_values_equal(pld->old_value, pld->new_value.value, canonical, newCount);
+    // Without an old value, there's nothing to be unchanged from.
+    bool unchanged = entry->hasOldValue && gate_putlog_values_equal(*pld, canonical);
     if (wantText && !(textConfig == caPutLogOnChange && unchanged))
         gate_send_put_log(g_textSink, false, *pld, canonical, pld->is_array);
     if (wantJson && !(jsonConfig == caPutLogOnChange && unchanged))
@@ -1143,6 +1192,7 @@ static void deliver_after_refresh(MetaRefreshCtx* ctx) {
         std::lock_guard<std::mutex> lock(ctx->msub->mtx);
         size_t sz = ctx->data->data.size();
         for (auto usub : ctx->msub->userSubs) {
+            if (!usub->enabled) continue;
             // This is the deferred delivery of the same upstream event ca_event_cb() already
             // counted as received -- only count it as a downstream post here, once per
             // subscriber it actually reaches.
@@ -1230,6 +1280,7 @@ static void ca_event_cb(struct event_handler_args args) {
         msub->lastData = newData;
         if (!isProperty) {
             for (auto usub : msub->userSubs) {
+                if (!usub->enabled) continue;
                 g_downstreamRate.record(sz);
                 // usub->cb is really rsrv's read_reply(pArg, dbChannel*, eventsRemaining,
                 // db_field_log*): pass the real dbChannel* (not msub), eventsRemaining=0 (so
@@ -2575,7 +2626,7 @@ void* gate_add_event(void* channel, gate_event_callback* cb, void* user_arg, voi
     GateClientQueue* q = (GateClientQueue*)queue;
     if (is_stat_handle(channel)) {
         GateStatEntry* stat = (GateStatEntry*)channel;
-        auto* sub = new GateStatEntry::Sub{(void (*)(void*, void*, int, void*))cb, user_arg, real_dbchan, stat, q};
+        auto* sub = new GateStatEntry::Sub{(void (*)(void*, void*, int, void*))cb, user_arg, real_dbchan, stat, q, true, true};
         {
             std::lock_guard<std::mutex> lock(statHandlesMutex);
             statSubHandles.insert(sub);
@@ -2590,7 +2641,7 @@ void* gate_add_event(void* channel, gate_event_callback* cb, void* user_arg, voi
         return (void*)sub;
     }
     GateChannel* gchan = ((GateView*)channel)->chan.get();
-    auto* usub = new GateChannel::MaskSub::UserSub{(void (*)(void*, void*, int, void*))cb, user_arg, real_dbchan, nullptr, q};
+    auto* usub = new GateChannel::MaskSub::UserSub{(void (*)(void*, void*, int, void*))cb, user_arg, real_dbchan, nullptr, q, true, true};
     // Every new CA monitor subscription gets one immediate delivery of the channel's current
     // value, regardless of whether other subscribers already exist for the same upstream mask
     // (e.g. this downstream client happens to request the same mask as the data subscription
@@ -2653,6 +2704,41 @@ void* gate_add_event(void* channel, gate_event_callback* cb, void* user_arg, voi
 // Skipping (2) would let the reader dereference a freed UserSub/Sub -- rsrv cancels
 // subscriptions (event_cancel_reply, destroyAllChannels) from the client's own TCP thread,
 // concurrently with that same client's reader thread draining the queue.
+void gate_event_enable(void* event_id, int enable) {
+    if (!event_id) return;
+    if (is_stat_sub(event_id)) {
+        auto* sub = (GateStatEntry::Sub*)event_id;
+        std::lock_guard<std::mutex> lock(sub->owner->mtx);
+        sub->enabled = enable != 0;
+        return;
+    }
+    auto* usub = (GateChannel::MaskSub::UserSub*)event_id;
+    std::lock_guard<std::mutex> lock(usub->owner->mtx);
+    usub->enabled = enable != 0;
+}
+
+// Whether the client gets the value or ECA_NORDACCESS is up to read_reply(), which checks its
+// read access when the event is delivered.
+void gate_post_single_event(void* event_id) {
+    if (!event_id) return;
+    if (is_stat_sub(event_id)) {
+        auto* sub = (GateStatEntry::Sub*)event_id;
+        std::lock_guard<std::mutex> lock(sub->owner->mtx);
+        if (!sub->fresh) gate_deliver(sub->queue, sub, sub->cb, sub->user_arg, sub->dbchan, nullptr);
+        sub->fresh = false;
+        return;
+    }
+    auto* usub = (GateChannel::MaskSub::UserSub*)event_id;
+    // Queued under the mutex, in order with ca_event_cb()'s events: see gate_add_event().
+    std::lock_guard<std::mutex> lock(usub->owner->mtx);
+    bool fresh = usub->fresh;
+    usub->fresh = false;
+    std::shared_ptr<GateData> data = usub->owner->lastData;
+    if (fresh || !data) return;
+    g_downstreamRate.record(data->data.size());
+    gate_deliver(usub->queue, usub, usub->cb, usub->user_arg, usub->dbchan, data);
+}
+
 void gate_cancel_event(void* event_id) {
     if (!event_id) return;
     if (is_stat_sub(event_id)) {
