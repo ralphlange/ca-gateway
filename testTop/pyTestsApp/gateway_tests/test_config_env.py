@@ -188,3 +188,98 @@ def test_bad_values():
         assert ('"EPICS_CA_MAX_ARRAY_BYTES" must be a string, a number, true/false or a list '
                 'of strings') in gw.output
         assert '"EPICS_CAS_SERVER_PORT" must be a port number' in gw.output
+
+
+def server_config(**keys) -> Dict[str, Any]:
+    return {
+        "version": 2,
+        "clients": [{"name": "good", "addrlist": "127.0.0.1", "autoaddrlist": False,
+                     "serverport": IOC_PORT}],
+        "servers": [server(**keys)],
+    }
+
+
+def test_server_interface_and_beacon_keys():
+    """EPICS_CAS_INTF_ADDR_LIST (here as a list) overrides interface,
+    EPICS_CAS_BEACON_ADDR_LIST overrides addrlist."""
+    listener = BeaconListener()
+    try:
+        cfg = server_config(EPICS_CAS_INTF_ADDR_LIST=["127.0.0.2", "127.0.0.3"],
+                            EPICS_CAS_BEACON_ADDR_LIST=f"127.0.0.1:{listener.port}",
+                            EPICS_CAS_AUTO_BEACON_ADDR_LIST=False)
+        with gateway(cfg) as gw:
+            assert gw.wait_for("gateStart: CA server running"), gw.output
+            assert (f"starting the CA server on 127.0.0.2:{GATEWAY_PORT} "
+                    f"127.0.0.3:{GATEWAY_PORT}") in gw.output, gw.output
+            deadline = time.monotonic() + 5.0
+            while not listener.since(0) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert listener.since(0), "no beacons at EPICS_CAS_BEACON_ADDR_LIST"
+            for address, served in (("127.0.0.3", True), ("127.0.0.1", False)):
+                with conftest.context_set_env("EPICS_CA_AUTO_ADDR_LIST", "NO"), \
+                        conftest.context_set_env("EPICS_CA_ADDR_LIST",
+                                                 f"{address}:{GATEWAY_PORT}"):
+                    conftest.reset_libca()
+                    value = get("gwtest:pvtotal", timeout=5.0 if served else 2.0)
+                    assert (value is not None) == served, (address, gw.output)
+    finally:
+        listener.close()
+
+
+def beacon_destinations(**keys) -> List[str]:
+    """Where the CA server sends its beacons, from its report ("casr")."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "gw.json")
+        with open(path, "w") as f:
+            json.dump(server_config(**keys), f)
+        script = os.path.join(tmp, "st.cmd")
+        with open(script, "w") as f:
+            f.write(f"gateLoadConfig {path}\ngateStart\ncasr 1\n")
+        out = subprocess.run([config.gateway_executable, script], stdin=subprocess.DEVNULL,
+                             capture_output=True, timeout=30.0, cwd=tmp).stdout.decode()
+    lines = out.splitlines()
+    start = [i for i, line in enumerate(lines) if line.startswith("Sending CAS-beacons to")]
+    assert len(start) == 1, out
+    count = int(lines[start[0]].split()[3])
+    return [line.strip() for line in lines[start[0] + 1:start[0] + 1 + count]]
+
+
+def test_server_auto_beacon_key():
+    """EPICS_CAS_AUTO_BEACON_ADDR_LIST overrides autoaddrlist, both ways: beacons go only to
+    the address list, or to the interface's own destination as well."""
+    only_listed = beacon_destinations(autoaddrlist=True, EPICS_CAS_AUTO_BEACON_ADDR_LIST="no")
+    assert only_listed == ["127.0.0.1:9"]
+    both = beacon_destinations(autoaddrlist=False, EPICS_CAS_AUTO_BEACON_ADDR_LIST="YES")
+    assert "127.0.0.1:9" in both and len(both) > 1
+
+
+def test_server_ignore_key():
+    """EPICS_CAS_IGNORE_ADDR_LIST overrides ignoreaddr: searches from there go unanswered."""
+    for ignored, override, served in (("192.0.2.1", "127.0.0.1", False),
+                                      ("127.0.0.1", "192.0.2.1 192.0.2.2", True)):
+        cfg = server_config(ignoreaddr=[ignored], EPICS_CAS_IGNORE_ADDR_LIST=override)
+        with conftest.gateway_channel_access_env(), gateway(cfg) as gw:
+            assert gw.wait_for("gateStart: CA server running"), gw.output
+            value = get("gwtest:pvtotal", timeout=5.0 if served else 2.0)
+            assert (value is not None) == served, (override, gw.output)
+
+
+def test_server_ignored_keys():
+    """EPICS_CA_* keys that aren't the CA server's: reported, naming the one to use."""
+    cfg = server_config(EPICS_CA_SERVER_PORT=9, EPICS_CA_BEACON_PERIOD=1,
+                        EPICS_CA_REPEATER_PORT=9, EPICS_CA_CONN_TMO=30)
+    with gateway(cfg) as gw:
+        assert gw.wait_for("gateStart: CA server running"), gw.output
+        assert f"starting the CA server on 127.0.0.1:{GATEWAY_PORT}" in gw.output
+        for name, hint in (("EPICS_CA_SERVER_PORT", ' ("serverport")'),
+                           ("EPICS_CA_BEACON_PERIOD", " (EPICS_CAS_BEACON_PERIOD)"),
+                           ("EPICS_CA_REPEATER_PORT", " (EPICS_CAS_BEACON_PORT)"),
+                           ("EPICS_CA_CONN_TMO", "")):
+            assert (f'"{name}" ignored: not a setting of the gateway\'s CA server{hint}\n'
+                    in gw.output + "\n"), gw.output
+
+
+def test_list_of_non_strings():
+    with gateway(server_config(EPICS_CAS_INTF_ADDR_LIST=["127.0.0.1", 2])) as gw:
+        assert gw.wait_for("not loaded"), gw.output
+        assert '"EPICS_CAS_INTF_ADDR_LIST" must contain strings' in gw.output
