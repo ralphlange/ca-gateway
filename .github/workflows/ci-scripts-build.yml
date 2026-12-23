@@ -152,9 +152,11 @@ jobs:
     - name: Automatic core dumper analysis
       uses: mdavidsaver/ci-core-dumper@master
     - name: "apt-get install"
+      # Usually well below a minute: rather fail than wait an hour for a stalled mirror
+      timeout-minutes: 10
       run: |
         sudo apt-get update
-        sudo apt-get -y install qemu-system-x86 g++-mingw-w64-x86-64 gdb libpcre2-dev procserv
+        sudo apt-get -y install gdb libpcre2-dev procserv
       if: runner.os == 'Linux'
     - name: Install Python test dependencies with pip
       run: |
@@ -218,6 +220,7 @@ jobs:
       with:
         submodules: true
     - name: "apt-get install"
+      timeout-minutes: 10
       run: |
         sudo apt-get update
         sudo apt-get -y install gdb libpcre2-dev procserv
