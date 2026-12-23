@@ -1,12 +1,15 @@
 """
 Requests to rsrv that current clients rarely or never send, but which reach the gateway's
 database shim (gateShim.c): the plain read of pre-3.14 clients, circuit priorities, access
-rights that change under a monitor, and rsrv's own report. The answers are compared with the
+rights that change under a monitor, overlapping or refused put-callbacks, searches over TCP
+(EPICS_CA_NAME_SERVERS), and rsrv's own reports. The answers are compared with the
 IOC's, where an IOC gives any.
 """
 
+import os
 import socket
 import struct
+import subprocess
 import tempfile
 import time
 from typing import List, Optional, Tuple
@@ -15,16 +18,21 @@ import pytest
 
 from . import config, conftest
 from .test_error_replies import (CA_MINOR_VERSION, CA_PROTO_READ, CA_PROTO_VERSION, DBR_DOUBLE,
-                                 RawCaClient, pad)
+                                 ECA_NOWTACCESS, RawCaClient, pad)
 from .test_queue_limits import CA_PROTO_EVENT_ADD, Subscriber, command, wait_for_output
 
 CA_PROTO_SEARCH = 6
+CA_PROTO_CLEAR_CHANNEL = 12
+CA_PROTO_WRITE_NOTIFY = 19
+DONT_REPLY = 5  # to a search for an unknown name
+DO_REPLY = 10
 ECA_NORMAL = 0 << 3 | 1
 ECA_NORDACCESS = 46 << 3 | 0
 DBR_STRING = 0
 DBR_CTRL_DOUBLE = 34
 
 READ_WRITE = "ASG(DEFAULT) {\n    RULE(1,WRITE)\n}\n"
+READ_ONLY = "ASG(DEFAULT) {\n    RULE(1,READ)\n}\n"
 NO_ACCESS = "ASG(DEFAULT) {\n    RULE(1,NONE)\n}\n"
 
 
@@ -208,3 +216,135 @@ def test_server_report():
                 if level >= 4:  # rsrv's per-channel level is 3 less
                     wait_for_output(gateway, r"# on eventq=1, access=rw", mark)
             assert updates(client, 0.2) == []  # still connected
+
+
+def test_client_report():
+    """rsrv's casmatch lists the clients with channels matching a pattern, at all levels."""
+    with conftest.run_ioc(), conftest.run_gateway() as gateway, Subscriber() as client:
+        client.subscribe(client.create_channel("gateway:passive0"))
+        client.events(1)
+        for level in range(6):
+            mark = command(gateway, f"casmatch gateway:* {level}")
+            wait_for_output(gateway, r"1 Matching Channel|1 client.*1 channel" if level else r"\b1\b", mark)
+        assert updates(client, 0.2) == []  # still connected
+
+
+def put_callback(client: RawCaClient, sid: int, value: float, ioid: int):
+    client.send(CA_PROTO_WRITE_NOTIFY, struct.pack(">d", value), dtype=DBR_DOUBLE, count=1,
+                p1=sid, p2=ioid)
+
+
+SLOW_DB = """
+record(calcout, "ioc:slowput") {
+    field(CALC, "A")
+    field(ODLY, "1")
+}
+"""
+
+
+def test_overlapping_put_callbacks():
+    """A put-callback on a channel whose previous one is still pending waits for that; both are
+    answered, in order, as by an IOC."""
+    with conftest.custom_environment(READ_WRITE, "gateway:\\(.*\\) ALIAS ioc:\\1\n", db_contents=SLOW_DB):
+        for port, pv in ((config.default_ioc_port, "ioc:slowput.A"),
+                         (config.default_gateway_port, "gateway:slowput.A")):
+            with RawCaClient(tcp_port(pv, port)) as client:
+                sid = client.create_channel(pv)
+                start = time.monotonic()
+                put_callback(client, sid, 1, 101)
+                put_callback(client, sid, 2, 102)
+                replies = []
+                for n in (1, 2):
+                    header, _ = client.receive(CA_PROTO_WRITE_NOTIFY)
+                    replies.append((header[4], header[5]))
+                    assert time.monotonic() - start > 0.9 * n, (pv, n)
+                assert replies == [(ECA_NORMAL, 101), (ECA_NORMAL, 102)], pv
+
+
+def test_put_callback_without_write_access():
+    """Refused with ECA_NOWTACCESS (libca doesn't even send it); the circuit stays up."""
+    with tempfile.NamedTemporaryFile(mode="wt", suffix=".acf") as acf:
+        acf.write(READ_ONLY)
+        acf.flush()
+        with conftest.run_ioc(), conftest.run_gateway(access=acf.name):
+            with RawCaClient(tcp_port("gateway:passive0", config.default_gateway_port)) as client:
+                sid = client.create_channel("gateway:passive0")
+                put_callback(client, sid, 5, 7)
+                header, _ = client.receive(CA_PROTO_WRITE_NOTIFY)
+                assert (header[4], header[5]) == (ECA_NOWTACCESS, 7)
+                assert struct.unpack(">d", client.read(sid)[1][:8])[0] == 0.0
+
+
+def test_clear_channel_with_monitor():
+    """Clearing a channel that still has a monitor (libca cancels it first) ends that too."""
+    with conftest.run_ioc() as ioc, conftest.run_gateway():
+        for port, pv in ((config.default_ioc_port, "ioc:passive0"),
+                         (config.default_gateway_port, "gateway:passive0")):
+            with Subscriber(tcp_port(pv, port)) as client:
+                sid = client.create_channel(pv)
+                client.subscribe(sid)
+                client.events(1)
+                client.send(CA_PROTO_CLEAR_CHANNEL, p1=sid, p2=1)
+                header, _ = client.receive(CA_PROTO_CLEAR_CHANNEL)
+                assert header[5] == 1, pv
+                command(ioc, f"dbpf ioc:passive0 {port}")
+                assert updates(client) == [], pv
+                assert client.create_channel(pv) >= 0  # the circuit is still up
+
+
+def tcp_search(port: int, name: str, reply: int) -> List[Tuple]:
+    """What a TCP search for `name` is answered with: (command, type, count, parameters)."""
+    with RawCaClient(port) as client:
+        client.send(CA_PROTO_SEARCH, pad(name.encode() + b"\0"), dtype=reply,
+                    count=CA_MINOR_VERSION, p1=77, p2=77)
+        answers = []
+        client.sock.settimeout(1.0)
+        try:
+            while True:
+                header, _ = client.receive_any()
+                if header[0] != CA_PROTO_VERSION:
+                    answers.append((header[0], *header[2:]))
+        except TimeoutError:
+            return answers
+
+
+def test_tcp_search():
+    """A search over TCP gets the IOC's answers, with the gateway's port; without a request for
+    a negative reply, an unknown name gets none."""
+    with conftest.run_ioc(), conftest.run_gateway():
+        ioc = tcp_port("ioc:passive0", config.default_ioc_port)
+        # This search also connects the PV upstream: the first one is not answered.
+        gateway = tcp_port("gateway:passive0", config.default_gateway_port)
+        for reply in (DONT_REPLY, DO_REPLY):
+            found = tcp_search(gateway, "gateway:passive0", reply)
+            assert [(a[0], a[1]) for a in found] == [(CA_PROTO_SEARCH, gateway)]
+            direct = tcp_search(ioc, "ioc:passive0", reply)
+            assert [(a[0], *a[2:]) for a in found] == [(a[0], *a[2:]) for a in direct]
+            unknown = tcp_search(gateway, "gateway:nonesuch", reply)
+            assert unknown == tcp_search(ioc, "ioc:nonesuch", reply)
+            assert len(unknown) == (reply == DO_REPLY)
+
+
+def test_name_server():
+    """A client using the gateway as its name server (EPICS_CA_NAME_SERVERS, searches over TCP
+    only) finds what it serves, on the GW Server with the port it asked, and nothing denied."""
+    other_port = config.default_gateway_port + 1
+    base = os.environ.get("IOC_EPICS_BASE", os.environ["EPICS_BASE"])
+
+    def caget(port: int, pv: str, wait: str) -> str:
+        env = dict(os.environ, EPICS_CA_AUTO_ADDR_LIST="NO", EPICS_CA_ADDR_LIST="",
+                   EPICS_CA_NAME_SERVERS=f"127.0.0.1:{port}")
+        return subprocess.run(
+            [os.path.join(base, "bin", config.host_arch, "caget"), "-t", "-w", wait, pv],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30,
+        ).stdout.decode().strip()
+
+    with conftest.run_ioc(), conftest.run_gateway(extra_commands=[
+        "gateAddDeny gw 'gateway:passive1' 127.0.0.1",
+        f"gateCreateServer gw2 127.0.0.1 default '' 0 {other_port}",
+        "gateAddPV gw2 'two:(.*)' '' '' 0 'ioc:$1'",
+    ]):
+        assert caget(config.default_gateway_port, "gateway:passive0", "10") == "0"
+        assert caget(other_port, "two:passive0", "10") == "0"
+        assert caget(config.default_gateway_port, "gateway:passive1", "2") == ""
+        assert caget(config.default_gateway_port, "two:passive0", "2") == ""

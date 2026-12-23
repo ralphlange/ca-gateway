@@ -135,6 +135,13 @@ def test_valid_targets(pattern: str, target: str, name: str, upstream: str):
     assert f"'{upstream}'" in out, out
 
 
+@pytest.mark.parametrize("command", ["gateSetUnsubscribeDelay", "gateSetDeadTimeout",
+                                     "gateSetInactiveTimeout", "gateSetDisconnectTimeout",
+                                     "gateSetReconnectInhibit"])
+def test_negative_time_refused(command: str):
+    assert "must be >= 0 (got -1), ignoring" in console([f"{command} -1"])
+
+
 def test_unknown_client_warned():
     """A route may name a client that is created later: added, with a warning."""
     out = console(["gateAddPV gw 'a:.*' later", "gateRouteReport"])
