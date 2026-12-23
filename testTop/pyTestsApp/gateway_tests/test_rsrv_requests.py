@@ -17,7 +17,8 @@ from typing import List, Optional, Tuple
 import pytest
 
 from . import config, conftest
-from .test_error_replies import (CA_MINOR_VERSION, CA_PROTO_READ, CA_PROTO_VERSION, DBR_DOUBLE,
+from .test_error_replies import (CA_MINOR_VERSION, CA_PROTO_READ, CA_PROTO_VERSION,
+                                 CA_PROTO_WRITE, DBR_DOUBLE,
                                  ECA_NOWTACCESS, RawCaClient, pad)
 from .test_queue_limits import CA_PROTO_EVENT_ADD, Subscriber, command, wait_for_output
 
@@ -28,6 +29,7 @@ DONT_REPLY = 5  # to a search for an unknown name
 DO_REPLY = 10
 ECA_NORMAL = 0 << 3 | 1
 ECA_NORDACCESS = 46 << 3 | 0
+ECA_PUTCBINPROG = 45 << 3 | 2
 DBR_STRING = 0
 DBR_CTRL_DOUBLE = 34
 
@@ -259,6 +261,48 @@ def test_overlapping_put_callbacks():
                     replies.append((header[4], header[5]))
                     assert time.monotonic() - start > 0.9 * n, (pv, n)
                 assert replies == [(ECA_NORMAL, 101), (ECA_NORMAL, 102)], pv
+
+
+STUCK_DB = "".join(f"""
+record(calcout, "ioc:stuck{n}") {{
+    field(CALC, "A")
+    field(ODLY, "66")
+}}
+""" for n in (1, 2))
+
+
+def test_put_callback_timeout():
+    """
+    A put-callback waits at most 60 s (rsrv's limit) for the channel's previous one. That is
+    then answered with ECA_PUTCBINPROG and cancelled, as by an IOC, and the new put is made.
+    The first one's completion, arriving from the IOC after that, must not pass for the
+    second's. Takes over a minute; the IOC is asked at the same time, on another record.
+    """
+    with conftest.custom_environment(READ_WRITE, "gateway:\\(.*\\) ALIAS ioc:\\1\n", db_contents=STUCK_DB):
+        with RawCaClient(tcp_port("ioc:stuck1.A", config.default_ioc_port)) as ioc, \
+                RawCaClient(tcp_port("gateway:stuck2.A", config.default_gateway_port)) as gw:
+            clients = ((ioc, ioc.create_channel("ioc:stuck1.A")),
+                       (gw, gw.create_channel("gateway:stuck2.A")))
+            odly = [ioc.create_channel(f"ioc:stuck{n}.ODLY") for n in (1, 2)]
+            start = time.monotonic()
+            for client, sid in clients:
+                put_callback(client, sid, 1, 101)
+            time.sleep(1.0)  # both records are waiting now, for 66 s; the next time for 3 s
+            for sid in odly:
+                ioc.send(CA_PROTO_WRITE, struct.pack(">d", 3), dtype=DBR_DOUBLE, count=1, p1=sid, p2=1)
+            for client, sid in clients:
+                put_callback(client, sid, 2, 102)
+            for client, sid in clients:
+                header, _ = client.receive(CA_PROTO_WRITE_NOTIFY, timeout=70)
+                assert (header[4], header[5]) == (ECA_PUTCBINPROG, 101)
+                assert 60 < time.monotonic() - start < 65
+            for client, sid in clients:
+                header, _ = client.receive(CA_PROTO_WRITE_NOTIFY, timeout=20)
+                assert (header[4], header[5]) == (ECA_NORMAL, 102)
+                # Not at 66 s, when the first put completes, but after the second's own 3 s.
+                assert time.monotonic() - start > 68
+            for client, sid in clients:
+                assert struct.unpack(">d", client.read(sid)[1][:8])[0] == 2.0
 
 
 def test_put_callback_without_write_access():
