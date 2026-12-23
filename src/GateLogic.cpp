@@ -1869,7 +1869,8 @@ static RouteMatch match_routes_locked(const GateServer* srv, const char* name, u
                                   (PCRE2_SPTR)allow->target.c_str(), allow->target.size(),
                                   outbuf, &outlen);
         if (rc < 0) {
-            // E.g. a "$3" in a target whose pattern has two groups: deny rather than guess.
+            // The target itself was checked (gate_check_target()), so e.g. a name too long for
+            // outbuf: deny rather than guess.
             PCRE2_UCHAR msg[128];
             pcre2_get_error_message(rc, msg, sizeof(msg));
             errlogPrintf("gateway: route '%s': target '%s' failed for '%s' (%s), denying\n",
@@ -3068,6 +3069,30 @@ extern "C++" pcre2_code* gate_compile_pattern(const std::string& pattern, int* c
     return re;
 }
 
+// Checks an ALIAS target against its (valid) pattern: its syntax, and that the groups it refers to
+// exist. pcre2_substitute() reads the target only on a match, so the pattern is made optional:
+// that always matches the empty string, with the same groups (unset ones are empty, as when
+// resolving a name).
+extern "C++" bool gate_check_target(const std::string& pattern, const std::string& target, std::string& err) {
+    if (target.empty()) return true;
+    int error;
+    PCRE2_SIZE offset;
+    std::string optional = "(?:(?:" + pattern + ")\\z)?";
+    pcre2_code* re = pcre2_compile((PCRE2_SPTR)optional.c_str(), PCRE2_ZERO_TERMINATED, PCRE2_ANCHORED,
+                                   &error, &offset, NULL);
+    if (!re) return true; // not decidable here: resolving a name still checks
+    PCRE2_UCHAR outbuf[512]; // as resolving a name
+    PCRE2_SIZE outlen = sizeof(outbuf) / sizeof(PCRE2_UCHAR);
+    int rc = pcre2_substitute(re, (PCRE2_SPTR)"", 0, 0, PCRE2_SUBSTITUTE_UNSET_EMPTY, NULL, NULL,
+                              (PCRE2_SPTR)target.c_str(), target.size(), outbuf, &outlen);
+    pcre2_code_free(re);
+    if (rc >= 0) return true;
+    PCRE2_UCHAR msg[128];
+    pcre2_get_error_message(rc, msg, sizeof(msg));
+    err = "bad target '" + target + "' for pattern '" + pattern + "': " + (const char*)msg;
+    return false;
+}
+
 static std::shared_ptr<Route> make_route(const GateRouteSpec& spec, std::string& err) {
     std::shared_ptr<Route> route(new Route());
     route->pattern = spec.pattern;
@@ -3088,6 +3113,7 @@ static std::shared_ptr<Route> make_route(const GateRouteSpec& spec, std::string&
         route->client = spec.client;
         route->asg = spec.asg.empty() ? "DEFAULT" : spec.asg;
         route->asl = spec.asl;
+        if (!gate_check_target(spec.pattern, spec.target, err)) return nullptr;
         route->target = spec.target;
     }
     return route;
@@ -3105,8 +3131,8 @@ static void describe_route(const Route& r, std::string& out) {
     if (!r.client.empty()) out += " (client " + r.client + ")";
 }
 
-// Appends routes to a server, all or none: every route is checked (pattern, DENY FROM hosts)
-// before any is added. Takes effect for the next search or claim.
+// Appends routes to a server, all or none: every route is checked (pattern, target, DENY
+// FROM hosts) before any is added. Takes effect for the next search or claim.
 extern "C++" bool gate_add_routes(const std::string& server, const std::vector<GateRouteSpec>& specs, std::string& err) {
     GateServer* srv = find_server(server);
     if (!srv) { err = "unknown server '" + server + "'"; return false; }
@@ -3420,6 +3446,23 @@ int gate_start(void) {
     g_started.store(true, std::memory_order_release);
     errlogPrintf("gateStart: starting the CA server on %s\n", join(ifaces).c_str());
     return 0;
+}
+
+int gate_report_skipped_interfaces(void) {
+    int skipped = 0;
+    for (const auto& kv : g_ifaceServers) {
+        if (rsrv_gate_listening(kv.first.first, kv.first.second)) continue;
+        struct sockaddr_in sa;
+        char buf[64];
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = kv.first.first;
+        sa.sin_port = htons(effective_port(*kv.second));
+        ipAddrToDottedIP(&sa, buf, sizeof(buf));
+        errlogPrintf("gateStart: error: server '%s' is not served on %s\n", kv.second->name.c_str(), buf);
+        skipped++;
+    }
+    return skipped;
 }
 
 // Registers the statistics PVs (gateInitStats, or a server's "statusprefix") as "<prefix><name>",

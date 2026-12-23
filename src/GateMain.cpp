@@ -44,7 +44,11 @@ static void stCall(const iocshArgBuf *) {
         if (rsrv_psrv->init) rsrv_psrv->init();
         if (rsrv_psrv->run) rsrv_psrv->run();
     }
-    errlogPrintf("gateStart: CA server running\n");
+    int skipped = gate_report_skipped_interfaces();
+    if (skipped)
+        errlogPrintf("gateStart: CA server running, but without %d of its interfaces\n", skipped);
+    else
+        errlogPrintf("gateStart: CA server running\n");
 }
 
 static const iocshArg pvA0 = { "server", iocshArgString }, pvA1 = { "pattern", iocshArgString }, pvA2 = { "client", iocshArgString },
@@ -237,6 +241,15 @@ static void gate_exit(int status) {
     fflush(stderr);
     GATE_COVERAGE_DUMP();
     std::_Exit(status);
+}
+
+// Called by rsrv's init (on gateStart's thread) when it could set up none of the interfaces, e.g.
+// as another gateway uses the port. rsrv can't be started a second time, and Base's
+// cantProceed(), used there, would leave a process that serves nothing and whose console is
+// dead. So end it, for procServ or systemd to notice (and restart it).
+extern "C" void gate_rsrv_failed(void) {
+    errlogPrintf("gateStart: can't serve on any interface, exiting\n");
+    gate_exit(1);
 }
 
 #ifndef _WIN32

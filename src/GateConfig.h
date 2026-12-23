@@ -65,6 +65,8 @@ bool gate_is_started();
 void gate_set_read_only(bool readOnly);
 // Compiles `pattern` as a whole-name match; null (and `err`) if it doesn't compile.
 pcre2_code* gate_compile_pattern(const std::string& pattern, int* captures, std::string& err);
+// Whether `target` (PCRE2 substitution, may be empty) is valid for `pattern`; else sets `err`.
+bool gate_check_target(const std::string& pattern, const std::string& target, std::string& err);
 
 // --- GateConfig.cpp
 bool gate_read_file(const std::string& path, std::string& content);

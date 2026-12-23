@@ -86,6 +86,9 @@ def test_report_get_modes():
     ("gateAddPV nope 'a:.*'", "gateAddPV: unknown server 'nope'"),
     ("gateAddPV gw ''", "gateAddPV: empty pattern"),
     ("gateAddPV gw 'a:['", "gateAddPV: bad pattern 'a:['"),
+    ("gateAddPV gw 'a:(.*)' '' '' 0 'b:$3'", "gateAddPV: bad target 'b:$3' for pattern 'a:(.*)'"),
+    ("gateAddPV gw 'a:(.*)' '' '' 0 'b:$'", "gateAddPV: bad target 'b:$' for pattern 'a:(.*)'"),
+    ("gateAddPV gw 'a:.*' '' '' 0 'b:$name'", "gateAddPV: bad target 'b:$name' for pattern 'a:.*'"),
     ("gateAddDeny nope 'a:.*'", "gateAddDeny: unknown server 'nope'"),
     ("gateAddDeny gw ''", "gateAddDeny: empty pattern"),
     ("gateAddDeny gw 'a:('", "gateAddDeny: bad pattern 'a:('"),
@@ -113,6 +116,23 @@ def test_refused(command: str, message: str):
     assert message in out, out
     assert routes(out) == NO_ROUTES, out
     assert "  gets: from the IOCs" in out.splitlines(), out
+
+
+@pytest.mark.parametrize("pattern, target, name, upstream", [
+    ("a:(.*)", "b:$1", "a:x", "b:x"),
+    ("a:(.*)", "b:$$1", "a:x", "b:$1"),
+    ("a:(?<n>.*)", "b:$n", "a:x", "b:x"),
+    ("a:(x)?(y)?", "b:$1$2", "a:y", "b:y"),  # a group that isn't set is empty
+    ("a:(x)|c:(y)", "b:$1$2", "c:y", "b:y"),
+    ("a:.*", "b:$0", "a:x", "b:a:x"),
+    ("^a:(.+)$", "b", "a:x", "b"),
+])
+def test_valid_targets(pattern: str, target: str, name: str, upstream: str):
+    """Valid targets pass the check, and give the expected upstream name."""
+    out = console([f"gateAddPV gw '{pattern}' '' '' 0 '{target}'",
+                   f"gateAsTest gw {name} user 127.0.0.1"])
+    assert "bad target" not in out, out
+    assert f"'{upstream}'" in out, out
 
 
 def test_unknown_client_warned():

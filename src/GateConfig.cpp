@@ -468,7 +468,7 @@ void read_routes(const JVal& pvs, const std::string& where, std::vector<GateRout
         if (!spec.pattern.empty()) {
             pcre2_code* re = gate_compile_pattern(spec.pattern, NULL, err);
             if (re) pcre2_code_free(re);
-            else errors.push_back(w + ": " + err);
+            if (!re || !gate_check_target(spec.pattern, spec.target, err)) errors.push_back(w + ": " + err);
         }
         out.push_back(spec);
     }

@@ -297,10 +297,12 @@ SOCKET* rsrv_grab_tcp(unsigned short *port)
         }
     }
 
-    if(ellCount(&casIntfAddrList)==0)
+    if(ellCount(&casIntfAddrList)==0) {
+        gate_rsrv_failed(); /* GATEWAY PATCH: exits; cantProceed() would only suspend the thread */
         cantProceed("Error: RSRV has empty interface list\n"
                     "The CA server can't function without binding to"
                     " at least one network interface.\n");
+    }
 
     return socks;
 }
@@ -780,8 +782,10 @@ void rsrv_init (void)
             free(conf);
         }
 
-        if(!havesometcp)
+        if(!havesometcp) {
+            gate_rsrv_failed(); /* GATEWAY PATCH: as in rsrv_grab_tcp() */
             cantProceed("CAS: No TCP server started\n");
+        }
     }
     free(socks);
 
@@ -792,6 +796,23 @@ void rsrv_init (void)
             &rsrv_online_notify_task, NULL);
 
     epicsEventMustWait(beacon_startStopEvent);
+}
+
+/* GATEWAY PATCH: whether rsrv_init() could set up the interface `addr` (network order) on its
+ * own port `port`, or, with port 0, on rsrv's default port (wherever that ended up). */
+int rsrv_gate_listening ( unsigned int addr, unsigned short port )
+{
+    ELLNODE *cur;
+
+    if ( port == 0 )
+        port = ca_server_port;
+    for ( cur = ellFirst ( &servers ); cur; cur = ellNext ( cur ) ) {
+        rsrv_iface_config *conf = CONTAINER ( cur, rsrv_iface_config, node );
+        if ( conf->tcpAddr.ia.sin_addr.s_addr == addr &&
+             conf->tcpAddr.ia.sin_port == htons ( port ) )
+            return 1;
+    }
+    return 0;
 }
 
 static

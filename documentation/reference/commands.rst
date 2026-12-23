@@ -71,6 +71,9 @@ Setting up
 ``gateStart``
    Start serving on all GW Servers' interfaces.
    Prints ``gateStart: CA server running`` when done.
+   An interface that can't be used, for example because its port is taken, is skipped:
+   ``gateStart`` then names the GW Server and the address it is not served on.
+   If no interface is left, the gateway exits with status 1.
    Can be run only once.
 
 Routes
@@ -90,6 +93,7 @@ clients still searching for names that were hidden then search again, and find t
    ``<client>`` ``""`` means any of the GW Server's GW Clients;
    ``<as_group>`` ``""`` means ``DEFAULT``.
    ``<target>`` uses PCRE2 substitution syntax (``$1``, ``${1}``).
+   A target with a syntax error, or using a group the pattern doesn't have, is refused.
 
    .. code-block:: text
 

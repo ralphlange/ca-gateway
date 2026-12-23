@@ -155,7 +155,8 @@ A Gateway Server is a set of network interfaces on which the gateway accepts Cha
    GW Servers can share a port if their interface addresses differ, and an address if their ports differ;
    an address and port belong to one GW Server only.
    A GW Server whose port differs from the default port never moves to another port:
-   if the port is taken, the interface is skipped with an error.
+   if the port is taken, the interface is skipped with an error
+   (and if no interface of any GW Server is left, the gateway exits with status 1).
    A GW Server on the default port (also when given explicitly)
    moves to a random TCP port if the default one is taken, as an IOC does.
 
@@ -270,6 +271,7 @@ For ``"allow"`` routes:
 ``target`` (string, optional)
    The name of the upstream PV, as a PCRE2 substitution:
    ``$1`` or ``${1}`` insert the first group matched by ``pattern``, ``$$`` a dollar sign.
+   Using a group that ``pattern`` doesn't have is an error.
    Without ``target``, the upstream PV has the name the client asked for.
 
 ``client`` (string, optional)

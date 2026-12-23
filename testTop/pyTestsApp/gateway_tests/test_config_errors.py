@@ -136,6 +136,10 @@ CASES = {
     "pvs unresolvable host": (cfg(servers=[server(pvs=[{"pattern": "a", "action": "deny",
                                                          "hosts": ["no.such.host.invalid"]}])]),
                               "can't resolve host", {}),
+    "pvs target group": (cfg(servers=[server(pvs=[{"pattern": "a:(.*)", "target": "b:$2"}])]),
+                         "pvs[0]: bad target 'b:$2' for pattern 'a:(.*)'", {}),
+    "pvs target syntax": (cfg(servers=[server(pvs=[{"pattern": "a:(.*)", "target": "b:${1"}])]),
+                          "pvs[0]: bad target 'b:${1' for pattern 'a:(.*)'", {}),
     "pvs bad regex": (cfg(servers=[server(pvs=[{"pattern": "a(", "action": "allow"}])]), "a(", {}),
 }
 

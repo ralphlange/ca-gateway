@@ -273,6 +273,9 @@ void rsrvFreePutNotify ( struct client *pClient,
 /* GATEWAY PATCH: see camessage.c */
 void rsrv_gate_client_work ( struct client *client );
 
+/* GATEWAY PATCH: rsrv has no interface to serve on. Ends the gateway (GateMain.cpp). */
+void gate_rsrv_failed ( void );
+
 /* GATEWAY PATCH: asynchronous READ_NOTIFY (see rsrv_gate_read_notify() in camessage.c). The
  * gateway's database shim forwards a get to the upstream IOC: dbChannel_get_notify() returns
  * nonzero if it does, and then calls done(arg, result) exactly once, from any thread, unless

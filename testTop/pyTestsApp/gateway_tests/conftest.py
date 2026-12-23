@@ -480,6 +480,8 @@ def context_set_env(key: str, value: Any):
     finally:
         if orig_value is not None:
             os.environ[key] = orig_value
+        else:
+            os.environ.pop(key, None)
 
 
 def is_pyepics_libca_initialized() -> bool:

@@ -99,7 +99,15 @@ The gateway can't use its port
 ------------------------------
 
 ``gateStart`` reports an error for an interface whose port is taken,
-and skips it.
+and skips it:
+
+.. code-block:: text
+
+   gateStart: error: server 'office' is not served on 10.1.0.5:5064
+   gateStart: CA server running, but without 1 of its interfaces
+
+If that leaves no interface at all, the gateway exits with status 1
+(under procServ, it is restarted until the port is free).
 Another gateway or a soft IOC on the same host may use the address and port.
 A GW Server without its own ``serverport`` instead moves its TCP port to a random one, as an IOC does.
 Clients still find it, because the reply to their search names the port.

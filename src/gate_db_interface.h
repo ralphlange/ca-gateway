@@ -116,6 +116,11 @@ void gate_as_test_cmd(const char* server, const char* pv, const char* user, cons
                       const char* roles);
 // gateStart: configures rsrv from the servers; 0 if GateMain.cpp should now start rsrv.
 int gate_start(void);
+// After rsrv's init: reports the server interfaces it couldn't set up (e.g. port taken), and
+// returns their number.
+int gate_report_skipped_interfaces(void);
+// In rsrv (caservertask.c): whether it listens on this interface; port 0: the default port.
+int rsrv_gate_listening(unsigned int addr, unsigned short port);
 void gate_load_config(const char* filename);
 // Loads an ACF (access security) file via asInitFile(); see GateLogic.cpp for details.
 void gate_load_access(const char* filename);
