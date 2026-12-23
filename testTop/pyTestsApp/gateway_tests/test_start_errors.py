@@ -18,6 +18,7 @@ from .test_error_replies import RawCaClient
 from .test_procserv import gateway_with_script
 
 PORT = config.default_gateway_port
+ABSENT = "192.0.2.1"  # a documentation address (RFC 5737)
 RUNNING = "gateStart: CA server running"
 
 
@@ -61,6 +62,35 @@ def test_one_server_skipped():
         assert f"gateStart: error: server 'gw2' is not served on 127.0.0.2:{PORT}" in out, out
         assert "server 'gw' is not served" not in out, out
         assert f"{RUNNING}, but without 1 of its interfaces" in out, out
+
+
+def test_address_not_on_this_host():
+    """An interface address this host doesn't have (e.g. mistyped) is reported like a taken port:
+    the other GW Server is served; if there is none, the gateway exits."""
+    absent = server(name="gw2", interface=[ABSENT])
+    out = run(["gateLoadConfig {dir}/gw.json", "gateStart", "gateRouteReport"],
+              {"gw.json": cfg(servers=[server(), absent])})
+    assert f"Skipping {ABSENT}:" in out and "is not an interface address" in out, out
+    assert f"gateStart: error: server 'gw2' is not served on {ABSENT}:{PORT}" in out, out
+    assert "server 'gw' is not served" not in out, out
+    assert f"{RUNNING}, but without 1 of its interfaces" in out, out
+
+    out = run(["gateLoadConfig {dir}/gw.json", "gateStart", "gateRouteReport"],
+              {"gw.json": cfg(servers=[absent])})
+    assert "gateStart: can't serve on any interface, exiting" in out, out
+    assert RUNNING not in out and "server 'gw2'\n" not in out, out
+
+
+@pytest.mark.parametrize("name", ["a", "z"])  # rsrv gets the interfaces in the names' order
+def test_address_not_on_this_host_keeps_default_port(name: str):
+    """Skipping such an address doesn't move the GW Servers on rsrv's default port to a random
+    one, as it does in Base's rsrv."""
+    with conftest.context_set_env("EPICS_CAS_SERVER_PORT", str(PORT)):
+        out = run(["gateLoadConfig {dir}/gw.json", "gateStart", "casr 1"],
+                  {"gw.json": cfg(servers=[server(), server(name=name, interface=[ABSENT])])})
+    assert f"server '{name}' is not served on {ABSENT}:{PORT}" in out, out
+    assert "Configured TCP port was unavailable" not in out, out
+    assert f"CAS-TCP server on 127.0.0.1:{PORT} " in out, out
 
 
 def test_default_port_moves():

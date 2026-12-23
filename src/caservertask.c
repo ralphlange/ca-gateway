@@ -255,6 +255,7 @@ SOCKET* rsrv_grab_tcp(unsigned short *port)
                     ellDelete(&casIntfAddrList, cur);
                     free(cur);
                     ok = 0;
+                    keepPort = 1; /* GATEWAY PATCH: the port isn't taken, the others keep it */
                     break;
                 }
                 /* if SOCK_EADDRINUSE or SOCK_EACCES try again with a different
